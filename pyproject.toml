@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "rosmonitoring"
 version = "3.0.0"
-description = "Integrated ROSMonitoring generator for ROS1/ROS2 topics, services, ordered traces, and status reporting."
+description = "Integrated ROSMonitoring generator for ROS1/ROS2 topics, services, actions, ordered traces, and status reporting."
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}

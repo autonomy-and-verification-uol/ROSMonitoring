@@ -148,3 +148,46 @@ def test_examples_readme_points_to_turtlesim_case_study():
     assert "TL/Reelay" in case_readme
     assert "turtlesim_safety_monitor/monitor_verdict" in case_readme
     assert "teleport_absolute_mon" in case_readme
+
+
+def test_clearpath_paper_trace_matches_generated_monitor_and_all_three_interlocks():
+    import json
+    from rosmonitoring.generator import render_monitor_source
+
+    case = EXAMPLES / "case_studies" / "clearpath_nav_arm"
+    cfg = load_config(case / "monitor.yaml")
+    monitor_spec, = cfg.monitors
+    assert len(monitor_spec.services) == 3 and len(monitor_spec.topics) == 2
+    scope = {"__name__": "generated_monitor"}
+    exec(render_monitor_source(monitor_spec, "ros2"), scope)
+    cls = scope["ROSMonitor_nav_arm_interlock_monitor"]
+    monitor = cls.__new__(cls)
+    channels = {i["legacy_name"]: i for i in scope["INTERFACES"]}
+    spec = importlib.util.spec_from_file_location("nav_arm", case / "nav_arm_property.py")
+    prop = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prop)
+    violations = []
+    for line in (case / "trace.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        interface = channels[row.get("topic") or row["service"]]
+        uid = row.get("goal_id")
+        kind = row.get("event_kind")
+        if kind in {"start_action_request", "start_action_response"}:
+            direction = "goal" if "request" in row else "goal_response"
+            payload = row.get("request", row.get("response"))
+        elif kind == "status":
+            direction, payload = "status", {"status_list": row["status_list"]}
+        else:
+            direction = "message"
+            payload = {"name": row["name"], "position": row["position"]}
+        event = monitor._event(interface, payload, direction, goal_id=bytes(uid["uuid"]).hex() if uid else None)
+        assert dict(monitor._wire_event(event), time=row["time"]) == row
+        state = prop.abstract_message(row)
+        if state["nav_request"] and not (state["arm_stowed"] or state["arm_carry"]):
+            violations.append(("P1", row["time"]))
+        if state["arm_request"] and state["navigation_active"]:
+            violations.append(("P2", row["time"]))
+        if state["gripper_open_request"] and state["navigation_active"]:
+            violations.append(("P3", row["time"]))
+    assert violations == [("P1", 1), ("P2", 5), ("P3", 7)]
+    assert state["arm_carry"] and state["nav_request"] and not state["navigation_active"]

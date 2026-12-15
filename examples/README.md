@@ -1,61 +1,49 @@
 # ROSMonitoring Examples
 
-This folder contains small ROS systems, monitor configurations, oracle traces,
-and terminal-by-terminal tutorials. The goal is to make each ROSMonitoring
-feature concrete:
+This folder contains small ROS systems, monitor configurations, oracle traces
+and terminal-by-terminal tutorials.
 
-- topic filtering;
-- service filtering;
-- passive logging;
-- source-time ordering on one topic and across multiple topics;
-- browser dashboard inspection;
-- trusted legacy oracle integration.
-- a larger turtlesim + TL/Reelay case study.
+| Try | Example |
+|---|---|
+| Topic filtering | [TL/Reelay](#example-1-tlreelay-oracle--topic-filtering), [RML/Prolog](#example-2-rmlprolog-oracle--topic-filtering), [LamaConv](#example-3-lamaconv-oracle--topic-filtering) |
+| Service filtering | [AddTwoInts](#example-4-service-filtering) |
+| Action goals, feedback, results and cancellation | [Fibonacci](#example-8-action-goal-filtering) |
+| ROS2 application integration | [XML remapping](#remapping-ros2-action-endpoints) or [monitoring selected endpoints](#monitoring-selected-endpoints) |
+| Action interlocks across frameworks | [Clearpath, Nav2 and MoveIt](#clearpath-nav2-and-moveit-interlock) |
+| Source-time ordering | [One topic](#example-5-ordered-topic-logging) or [several topics](#example-6-global-ordered-topics) |
+| Browser dashboard | [Two monitors](#example-7-mixed-dashboard) |
+| Complete ROS2 case study | [Turtlesim and TL/Reelay](case_studies/turtlesim_reelay/README.md) |
+| ROS1 | [Catkin quick start and Docker smoke test](../README.md#quick-start-ros1-monitor) |
 
-All commands below assume the repository root is stored in
-`ROSMONITORING_HOME`.
+## Setup
+
+Install the generator and tutorial dependencies once from the repository
+root with Python 3.9 or newer.
 
 ```bash
-export ROSMONITORING_HOME=/path/to/ROSMonitoring
-cd "$ROSMONITORING_HOME"
-python3 -m pip install -e .[dev]
+python3 -m pip install -e '.[dev]'
 ```
 
-If you are already somewhere inside this repository, including inside a
-generated workspace such as `examples_ws`, you can recover the variable with:
+**In each new terminal**, start in the repository root and run the following
+commands. They set the paths used throughout the tutorials.
 
 ```bash
-export ROSMONITORING_HOME="$(
-python3 - <<'PY'
-from pathlib import Path
-for candidate in [Path.cwd(), *Path.cwd().parents]:
-    if (candidate / "src" / "rosmonitoring").is_dir() and (candidate / "examples" / "tutorials").is_dir():
-        print(candidate)
-        raise SystemExit(0)
-raise SystemExit("Could not find ROSMonitoring root. Set ROSMONITORING_HOME manually.")
-PY
-)"
-cd "$ROSMONITORING_HOME"
-```
-
-Check it before running tutorial commands:
-
-```bash
-test -f "$ROSMONITORING_HOME/examples/tutorials/topic_filter_rml.yaml" && echo "$ROSMONITORING_HOME"
-```
-
-For ROS2 terminals:
-
-```bash
+export ROSMONITORING_HOME="$PWD"
 unset COLCON_PREFIX_PATH AMENT_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH
 source /opt/ros/humble/setup.bash
-cd "$ROSMONITORING_HOME"
+test -f "$ROSMONITORING_HOME/examples/tutorials/tutorial_action.yaml" && echo "$ROSMONITORING_HOME"
 ```
 
 Change `/opt/ros/humble/setup.bash` if you use another ROS2 distribution.
 Run that reset before starting a new generated workspace. If an old workspace is
 still sourced, `colcon` can record a stale overlay and `ros2 run` may report
 `No executable found`.
+
+Run one tutorial at a time. Stop its processes with Ctrl+C before moving to
+the next tutorial. Online examples reuse oracle port `8080` and the dashboard
+uses port `8765`. Start the oracle before the monitor. If it is unavailable,
+the monitor logs `unknown` and forwards traffic. Restart the monitor once
+the oracle is running to enable filtering.
 
 For a fresh dashboard/log view on each new run, export a session id before
 starting generated monitors:
@@ -104,9 +92,9 @@ for yaml in examples/tutorials/*.yaml; do
 done
 ```
 
-For ROS2 tutorials, a stronger check is to generate each workspace and run
-`colcon build`. The project test suite performs this style of check on temporary
-workspaces during release verification.
+Validation checks YAML configuration without starting ROS. The
+[development checklist](../README.md#development-checklist) also generates
+each ROS2 workspace and runs `colcon build`.
 
 ## Larger Case Study: Turtlesim + TL/Reelay
 
@@ -552,15 +540,275 @@ cd "$ROSMONITORING_HOME/examples_dashboard_ws"
 ros2 topic echo /dashboard_chatter_guard/monitor_verdict std_msgs/msg/String
 ```
 
-Then run:
+In another terminal, generate traffic for both monitors.
 
 ```bash
+cd "$ROSMONITORING_HOME/examples_dashboard_ws"
+. install/setup.bash
 python3 ../examples/ros2_system/chatter_talker.py --topic /chatter_mon --once
 python3 ../examples/ros2_system/ordered_pose_publisher.py
 ```
 
 `chatter_talker.py` runs forever unless `--once` is passed. The chatter monitor
 observes `/chatter_mon`; the ordered-pose monitor observes `/ordered_pose`.
+
+## Example 8. Action goal filtering
+
+The [Fibonacci monitor](tutorials/tutorial_action.yaml) serves
+`/fibonacci_mon` and forwards allowed goals to `/fibonacci`. Run the
+[setup commands](#setup) in each of four terminals. This example uses the
+ROS2 packages `example_interfaces` and `action_msgs`. You can check the action
+definition with `ros2 interface show example_interfaces/action/Fibonacci`.
+
+The [tutorial oracle](oracles/tutorial_oracle.py) checks
+`request.goal.order` on `start_action_request` and permits the other
+lifecycle steps. The monitor also supports [filtering replies, progress
+updates and cancellations](../README.md#ros2-action-filtering) when an
+oracle checks those events.
+
+**Terminal A** starts the oracle before the monitor connects.
+
+```bash
+cd "$ROSMONITORING_HOME"
+python3 examples/oracles/tutorial_oracle.py --port 8080 --log ./examples_action_ws/logs/oracle.jsonl
+```
+
+**Terminal B** runs the original server.
+
+```bash
+cd "$ROSMONITORING_HOME"
+python3 examples/ros2_system/fibonacci_server.py
+```
+
+**Terminal C** generates and builds `monitor` and `rosmonitoring_interfaces`,
+then runs the proxy. The second package defines the ROS2 violation message.
+
+```bash
+cd "$ROSMONITORING_HOME"
+python3 -m rosmonitoring.cli validate examples/tutorials/tutorial_action.yaml
+python3 -m rosmonitoring.cli generate examples/tutorials/tutorial_action.yaml --output examples_action_ws/src
+cd examples_action_ws
+colcon build
+source install/setup.bash
+ros2 run monitor fibonacci_guard -- --dashboard --fresh-session
+```
+
+Optionally, use a fifth terminal to watch [ROS2 action warnings](../README.md#ros2-action-warnings).
+After [setup](#setup), start this subscriber before sending the goals.
+Order 21 triggers a warning. A rejection by the server alone does not.
+
+```bash
+cd "$ROSMONITORING_HOME/examples_action_ws"
+source install/setup.bash
+ros2 topic echo --full-length /fibonacci_guard/monitor_error rosmonitoring_interfaces/msg/MonitorError
+```
+
+**Terminal D** sends three goals through the proxy.
+
+```bash
+ros2 action send_goal /fibonacci_mon example_interfaces/action/Fibonacci "{order: 5}" --feedback
+ros2 action send_goal /fibonacci_mon example_interfaces/action/Fibonacci "{order: 21}"
+ros2 action send_goal /fibonacci_mon example_interfaces/action/Fibonacci "{order: 1}"
+```
+
+Check both Terminal B and the [dashboard](http://127.0.0.1:8765). The two
+rejections look identical to the client, but they have different causes.
+
+| Order | Client sees | Server sees | Monitor records |
+|---|---|---|---|
+| 5 | Feedback, then `[0, 1, 1, 2, 3]` | `Received order 5` | Goal, acceptance, feedback, status and result |
+| 21 | Rejection | No request | Oracle blocks orders above 20. **Status Timeline** shows `blocked` |
+| 1 | Rejection | `Received order 1` | Server rejects orders below 2. **Observed Events** shows `start_action_response` with `response.accepted` set to `false` |
+
+To try cancellation, press Ctrl+C while this command is printing feedback.
+
+```bash
+ros2 action send_goal /fibonacci_mon example_interfaces/action/Fibonacci "{order: 20}" --feedback
+```
+
+A successful cancellation produces `cancel_action_request`,
+`cancel_action_response` and a `get_result_response` with
+`response.status` equal to `5` (canceled). In Terminal D, compare the
+event log, monitor decisions and oracle replies.
+
+```bash
+cd "$ROSMONITORING_HOME/examples_action_ws"
+cat logs/fibonacci_guard.jsonl
+cat logs/status.jsonl
+cat logs/oracle.jsonl
+```
+
+To match the CLI's hexadecimal goal ID to the UUIDs in the log, run this
+in the same directory. A status message can contain several goal IDs.
+
+```bash
+python3 - <<'PY'
+import json
+
+with open("logs/fibonacci_guard.jsonl") as stream:
+    for line in stream:
+        event = json.loads(line)
+        ids = event.get("goal_ids", [])
+        if "goal_id" in event:
+            ids = [event["goal_id"], *ids]
+        print(event["event_kind"], *(bytes(goal["uuid"]).hex() for goal in ids))
+PY
+```
+
+For offline logging, remove the `oracle` block and set `action: log` in a
+copy of the YAML. Regenerate and rebuild the monitor from that copy. Clients
+still send goals to `/fibonacci_mon`.
+
+## Remapping ROS2 action endpoints
+
+This alternative uses the endpoint routing described by
+[Paltrinieri and Ferrando](https://arxiv.org/pdf/2611.22407#page=5).
+Both application nodes use the original action name `/fibonacci`. The
+generator writes an XML launch copy containing the required remaps.
+Stop the previous example before starting this one.
+
+The following example uses the ROS2 Humble packages
+`examples_rclpy_minimal_action_client` and
+`examples_rclpy_minimal_action_server`. After [setup](#setup), save this
+as `examples_action_ws/run.xml` in the repository. Create the directory
+first if you skipped the previous tutorial.
+
+```xml
+<launch>
+  <node pkg="examples_rclpy_minimal_action_server" exec="server" name="fib_server"/>
+  <node pkg="examples_rclpy_minimal_action_client" exec="client" name="fib_client"/>
+</launch>
+```
+
+Save this as `examples_action_ws/monitor.yaml`. Each name in `clients`
+or `servers` must match one declared node. Its `path` points to the XML
+launch file. Set the optional `package` field if you also want the
+generator to match the XML node's `pkg`.
+
+```yaml
+ros_version: ros2
+nodes:
+  - node: {name: fib_client, path: run.xml}
+  - node: {name: fib_server, path: run.xml}
+monitors:
+  - monitor:
+      id: fib_trace
+      log: ./logs/fib_trace.jsonl
+      actions:
+        - name: /fibonacci
+          type: example_interfaces.action.Fibonacci
+          action: log
+          clients: [fib_client]
+          servers: [fib_server]
+```
+
+In the first terminal, generate and build a separate workspace for this
+configuration, then start the monitor.
+
+```bash
+cd "$ROSMONITORING_HOME/examples_action_ws"
+python3 -m rosmonitoring.cli generate monitor.yaml --output remapped/src
+cd remapped
+cat src/monitor/launch/run_instrumented.xml
+colcon build
+source install/setup.bash
+ros2 run monitor fib_trace -- --fresh-session
+```
+
+In a second terminal, source ROS2 and launch the instrumented application.
+
+```bash
+cd "$ROSMONITORING_HOME/examples_action_ws/remapped"
+source install/setup.bash
+ros2 launch monitor run_instrumented.xml
+```
+
+The client sends a goal automatically. Check
+`examples_action_ws/remapped/logs/fib_trace.jsonl` for lifecycle events.
+The source `run.xml` stays unchanged. For example, the generated client
+calls `/fibonacci/_action/send_goal_mon`, and the server publishes to
+`/fibonacci/_action/feedback_mon`. The monitor forwards traffic to the
+original endpoints.
+
+- With `clients` only, the monitor proxies the three services and observes
+  the two original topics passively. It cannot suppress those publications.
+- With `servers` only, the monitor proxies feedback and status. Remap
+  client calls to `send_goal_mon`, `get_result_mon` and `cancel_goal_mon`
+  under `/fibonacci/_action/` to intercept those calls too.
+- With neither field, the [whole-action proxy](#example-8-action-goal-filtering)
+  uses `/fibonacci_mon` as its base.
+
+For online enforcement, add an `oracle` block to the monitor, set
+`action: filter` and start the oracle before the monitor. Filtering an
+action with declared clients or servers requires an oracle configuration.
+
+## Monitoring selected endpoints
+
+You can choose individual ROS2 action topics and services and give each
+its own policy. For example, the following configuration checks goal
+submission and observes status while leaving feedback and result retrieval
+outside the monitor.
+
+```yaml
+ros_version: ros2
+monitors:
+  - monitor:
+      id: selected_steps
+      log: ./logs/selected_steps.jsonl
+      oracle: {url: 127.0.0.1, port: 8080}
+      topics:
+        - name: /fibonacci/_action/status
+          type: action_msgs.msg.GoalStatusArray
+          action: log
+      services:
+        - name: /fibonacci/_action/send_goal
+          type: example_interfaces.action.Fibonacci_SendGoal
+          action: filter
+        - name: /fibonacci/_action/cancel_goal
+          type: action_msgs.srv.CancelGoal
+          action: log
+```
+
+Remap the client's `/fibonacci/_action/send_goal` and
+`/fibonacci/_action/cancel_goal` calls to those names with `_mon` appended.
+The status subscription is passive. Including `cancel_goal` lets the
+monitor request cancellation if the oracle rejects a server acceptance.
+The original action name in these events is `/fibonacci`, including the
+leading slash. Check the [endpoint type table](../docs/architecture.md#ros2-endpoints)
+for the other supported names. Declare each action either as a whole
+or through explicit endpoints in the same monitor.
+
+## Clearpath Nav2 and MoveIt interlock
+
+The [configuration](case_studies/clearpath_nav_arm/monitor.yaml) and
+[Reelay property](case_studies/clearpath_nav_arm/nav_arm_property.py)
+adapt the [original case study](https://github.com/GiacomoPaltrinieri/ROSMonitoring/tree/1be0ec409aa3aed557c0d60d20b0d821f8e9d4e6/examples/clearpath_nav_arm)
+from [section 4.1 of the paper](https://arxiv.org/pdf/2611.22407#page=9).
+The [13-event trace](case_studies/clearpath_nav_arm/trace.jsonl) uses
+synthetic messages containing the fields the property reads. It exercises
+all three rules without running a robot, ROS2 or Gazebo.
+
+With the TL/Reelay dependencies installed, run from the repository root.
+
+```bash
+case_dir="$PWD/examples/case_studies/clearpath_nav_arm"
+python3 -m rosmonitoring.cli validate "$case_dir/monitor.yaml"
+PYTHONPATH="$case_dir:${PYTHONPATH:-}" python3 oracle/TLOracle/oracle.py \
+  --offline --discrete --property nav_arm_property --trace "$case_dir/trace.jsonl"
+```
+
+Expect three violations. The first navigation request arrives before a
+stowed or carrying pose has been observed (P1). During navigation the arm
+requests a trajectory (P2), then the gripper receives an open command
+(P3). Once the navigation status becomes terminal, both commands pass.
+The mixed status snapshot includes a completed goal and an executing one,
+so navigation remains active at that point.
+
+For ROS2 generation, the YAML selects the three `send_goal` services and
+passively observes navigation status and joint states. A running system
+must supply the Nav2 and controller interfaces, publish the named topics,
+and remap the three client service names to their `_mon` endpoints. The
+simulation and robot launch files remain in the original case study.
 
 ## Offline Oracle Experiments
 

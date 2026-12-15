@@ -11,6 +11,12 @@ from websockets.exceptions import ConnectionClosed
 
 
 def verdict_for(event: dict) -> str:
+    if (
+        event.get("event_kind") == "start_action_request"
+        and event.get("action_name", "").lstrip("/") == "fibonacci"
+        and event.get("request", {}).get("goal", {}).get("order", 0) > 20
+    ):
+        return "currently_false"
     if event.get("topic") == "chatter" and event.get("data") == "drop":
         return "currently_false"
     if event.get("service") == "add_two_ints":
@@ -43,7 +49,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--log", type=Path, default=Path("./logs/oracle.jsonl"))
     args = parser.parse_args()
-    asyncio.run(serve(args.port, args.log))
+    try:
+        asyncio.run(serve(args.port, args.log))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

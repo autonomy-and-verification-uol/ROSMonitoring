@@ -7,7 +7,9 @@ import pprint
 import textwrap
 from typing import Iterable
 
-from .config import InterfaceSpec, MonitorSpec, ProjectConfig
+from .config import ACTION_IMPL_TYPES, InterfaceSpec, MonitorSpec, ProjectConfig, validate_action_types
+from .instrumentation import render_ros2_action_launches
+from ._interfaces import error_interface_files
 from .status import HTML as DASHBOARD_HTML
 
 
@@ -58,17 +60,21 @@ def _remove_stale_generated_monitors(output_path: Path, files: list[GeneratedFil
 def render_project(config: ProjectConfig, ros_version: str) -> list[GeneratedFile]:
     monitors = [_monitor_file(monitor, ros_version) for monitor in config.monitors]
     if ros_version == "ros2":
+        launches = render_ros2_action_launches(config)
+        messages = error_interface_files() if any(_has_actions(m) for m in config.monitors) else {}
         return [
+            *(GeneratedFile(Path(name), source) for name, source in messages.items()),
             GeneratedFile(Path("monitor/package.xml"), _ros2_package_xml(config.monitors)),
-            GeneratedFile(Path("monitor/setup.py"), _ros2_setup(config.monitors)),
+            GeneratedFile(Path("monitor/setup.py"), _ros2_setup(config.monitors, launches)),
             GeneratedFile(Path("monitor/setup.cfg"), "[develop]\nscript_dir=$base/lib/monitor\n[install]\ninstall_scripts=$base/lib/monitor\n"),
             GeneratedFile(Path("monitor/resource/monitor"), ""),
             GeneratedFile(Path("monitor/monitor/__init__.py"), ""),
             GeneratedFile(Path("monitor/launch/monitor.launch.py"), _ros2_launch(config.monitors)),
+            *(GeneratedFile(Path("monitor/launch") / name, source) for name, source in launches.items()),
             *monitors,
         ]
     return [
-        GeneratedFile(Path("monitor/package.xml"), _ros1_package_xml()),
+        GeneratedFile(Path("monitor/package.xml"), _ros1_package_xml(config.monitors)),
         GeneratedFile(Path("monitor/CMakeLists.txt"), _ros1_cmakelists(config.monitors)),
         *[_ros1_launch_file(monitor) for monitor in config.monitors],
         *monitors,
@@ -81,9 +87,14 @@ def _monitor_file(monitor: MonitorSpec, ros_version: str) -> GeneratedFile:
     return GeneratedFile(Path(f"monitor/src/{monitor.id}.py"), render_monitor_source(monitor, ros_version))
 
 
+def _has_actions(monitor: MonitorSpec) -> bool:
+    return bool(monitor.actions) or any(i.action_endpoint for i in monitor.interfaces)
+
+
 def render_monitor_source(monitor: MonitorSpec, ros_version: str) -> str:
-    imports = _message_imports(monitor.interfaces)
-    interfaces_literal = pprint.pformat([_interface_dict(interface) for interface in monitor.interfaces], width=100)
+    validate_action_types(monitor, ros_version)
+    imports = _message_imports(monitor.interfaces, ros_version)
+    interfaces_literal = pprint.pformat([_interface_dict(interface, ros_version) for interface in monitor.interfaces], width=100)
     oracle_literal = "None"
     if monitor.oracle:
         oracle_literal = repr(
@@ -94,6 +105,10 @@ def render_monitor_source(monitor: MonitorSpec, ros_version: str) -> str:
             }
         )
     class_name = f"ROSMonitor_{monitor.id}"
+    dashboard_runtime = Path(__file__).with_name("_dashboard.py").read_text(encoding="utf-8")
+    action_runtime = ""
+    if monitor.actions or (ros_version == "ros2" and _has_actions(monitor)):
+        action_runtime = Path(__file__).with_name(f"_{ros_version}_action.py").read_text(encoding="utf-8")
     if ros_version == "ros2":
         runtime = _ros2_runtime(class_name)
     else:
@@ -105,9 +120,10 @@ This file is generated. Edit the YAML configuration and regenerate instead of
 editing this monitor by hand.
 """
 
-from __future__ import annotations
+{dashboard_runtime}
 
 import argparse
+import array
 try:
     import fcntl
 except Exception:
@@ -115,12 +131,9 @@ except Exception:
 import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import itertools
-import json
 import os
-from pathlib import Path
 import threading
 import time
-from typing import Any
 from urllib.parse import urlparse
 
 try:
@@ -153,8 +166,10 @@ def message_to_dict(message: Any) -> Any:
         return message
     if isinstance(message, bytes):
         return message.decode("utf-8", errors="replace")
-    if isinstance(message, (list, tuple)):
+    if isinstance(message, (list, tuple, array.array)):
         return [message_to_dict(item) for item in message]
+    if hasattr(message, "tolist"):
+        return message_to_dict(message.tolist())
     if isinstance(message, dict):
         return {{str(key): message_to_dict(value) for key, value in message.items()}}
     slots = getattr(message, "__slots__", None)
@@ -275,102 +290,7 @@ class OrderedEventBuffer:
         return ready
 
 
-def read_status_log(log_path: str) -> dict[str, Any]:
-    path = Path(log_path)
-    monitors: dict[str, dict[str, Any]] = {{}}
-    events = 0
-    violations = 0
-    if not path.exists():
-        return {{"monitors": monitors, "events": events, "violations": violations}}
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            monitor_id = item.get("monitor", "unknown")
-            monitor = monitors.setdefault(
-                monitor_id,
-                {{"status": "unknown", "last_seen": None, "events": 0, "violations": 0, "interfaces": {{}}}},
-            )
-            monitor["status"] = item.get("status", monitor["status"])
-            monitor["last_seen"] = item.get("time", monitor["last_seen"])
-            if item.get("status") == "event":
-                events += 1
-                monitor["events"] += 1
-                interface = item.get("interface", "unknown")
-                monitor["interfaces"][interface] = monitor["interfaces"].get(interface, 0) + 1
-                if item.get("verdict") is False:
-                    violations += 1
-                    monitor["violations"] += 1
-    return {{"monitors": monitors, "events": events, "violations": violations}}
-
-
-def read_jsonl_tail(log_path: str, limit: int = 200) -> list[dict[str, Any]]:
-    path = Path(log_path)
-    if not path.exists():
-        return []
-    rows = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return rows[-limit:]
-
-
-def monitor_event_log_paths(status_rows: list[dict[str, Any]]) -> dict[str, str]:
-    paths = {{}}
-    for item in status_rows:
-        monitor = item.get("monitor")
-        log_path = item.get("log_path")
-        if monitor and log_path:
-            paths[str(monitor)] = str(log_path)
-    return paths
-
-
-def read_monitor_events(status_rows: list[dict[str, Any]], default_monitor: str, default_log_path: str) -> dict[str, list[dict[str, Any]]]:
-    paths = monitor_event_log_paths(status_rows)
-    paths.setdefault(default_monitor, default_log_path)
-    events = {{}}
-    for monitor, path in sorted(paths.items()):
-        rows = []
-        for event in read_jsonl_tail(path):
-            annotated = dict(event)
-            annotated["_monitor"] = monitor
-            rows.append(annotated)
-        events[monitor] = rows
-    return events
-
-
-def monitor_configs_from_status_rows(status_rows: list[dict[str, Any]], current_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    configs = {{str(current_config["id"]): dict(current_config)}}
-    for item in status_rows:
-        monitor = item.get("monitor")
-        if not monitor:
-            continue
-        config = configs.setdefault(str(monitor), {{"id": str(monitor)}})
-        if item.get("ros_version"):
-            config["ros_version"] = item["ros_version"]
-        if item.get("log_path"):
-            config["log_path"] = item["log_path"]
-        if item.get("interfaces"):
-            config["interfaces"] = item["interfaces"]
-    return configs
-
-
 def dashboard_payload() -> dict[str, Any]:
-    recent_status = read_jsonl_tail(STATUS_LOG_PATH)
-    events_by_monitor = read_monitor_events(recent_status, MONITOR_ID, LOG_PATH)
-    recent_events = []
-    for rows in events_by_monitor.values():
-        recent_events.extend(rows)
-    recent_events.sort(key=lambda item: item.get("time", 0))
     current_config = {{
         "id": MONITOR_ID,
         "ros_version": ROS_VERSION,
@@ -380,17 +300,7 @@ def dashboard_payload() -> dict[str, Any]:
         "log_path": LOG_PATH,
         "status_log_path": STATUS_LOG_PATH,
     }}
-    return {{
-        "status": read_status_log(STATUS_LOG_PATH),
-        "status_log": STATUS_LOG_PATH,
-        "event_log": LOG_PATH,
-        "event_logs": monitor_event_log_paths(recent_status),
-        "recent_status": recent_status,
-        "recent_events": recent_events[-200:],
-        "recent_events_by_monitor": events_by_monitor,
-        "monitor_config": current_config,
-        "monitor_configs": monitor_configs_from_status_rows(recent_status, current_config),
-    }}
+    return build_dashboard_payload(STATUS_LOG_PATH, event_log_path=LOG_PATH, monitor_config=current_config)
 
 
 def parse_monitor_args(args=None):
@@ -414,6 +324,7 @@ def parse_monitor_args(args=None):
     parser.add_argument("--session-id", default=os.environ.get("ROSMONITORING_SESSION_ID", str(os.getppid())))
     return parser.parse_known_args(args)
 
+{action_runtime}
 
 {runtime}
 
@@ -421,14 +332,23 @@ def parse_monitor_args(args=None):
     return source
 
 
-def _message_imports(interfaces: Iterable[InterfaceSpec]) -> str:
-    imports = []
-    for package, name in sorted({_split_type(interface.type) for interface in interfaces}):
-        imports.append(f"    from {package} import {name}")
-    body = "\n".join(imports) if imports else "    pass"
-    names = ", ".join(sorted({name for _, name in (_split_type(interface.type) for interface in interfaces)}))
-    fallback = "\n".join(f"    {name} = object" for _, name in sorted({_split_type(interface.type) for interface in interfaces}))
-    return f"""try:\n{body}\nexcept Exception:\n{fallback or '    pass'}"""
+def _message_imports(interfaces: Iterable[InterfaceSpec], ros_version: str) -> str:
+    # Resolve at node startup so a generated module remains importable without
+    # ROS. Types from different packages can share a class name (e.g. Fibonacci).
+    lines = ["def _load_ros_types():", "    types = {}"]
+    by_type = {interface.type: interface for interface in interfaces}
+    for type_name, interface in sorted(by_type.items()):
+        package, name = _split_type(type_name)
+        endpoint = interface.action_endpoint
+        expr = "ros_type"
+        if ros_version == "ros2" and endpoint in ACTION_IMPL_TYPES:
+            suffix, attribute = ACTION_IMPL_TYPES[endpoint]
+            name = name[:-len(suffix)]
+            expr = f"ros_type.Impl.{attribute}"
+        lines.append(f"    from {package} import {name} as ros_type")
+        lines.append(f"    types[{type_name!r}] = {expr}")
+    lines.append("    return types")
+    return "\n".join(lines)
 
 
 def _split_type(type_name: str) -> tuple[str, str]:
@@ -438,9 +358,9 @@ def _split_type(type_name: str) -> tuple[str, str]:
     return type_name[:index], type_name[index + 1 :]
 
 
-def _interface_dict(interface: InterfaceSpec) -> dict[str, object]:
+def _interface_dict(interface: InterfaceSpec, ros_version: str) -> dict[str, object]:
     _, type_name = _split_type(interface.type)
-    return {
+    result = {
         "key": f"{interface.kind}:{interface.normalized_name}",
         "name": interface.normalized_name,
         "legacy_name": interface.name,
@@ -456,6 +376,12 @@ def _interface_dict(interface: InterfaceSpec) -> dict[str, object]:
         "max_delay_ms": interface.ordering.max_delay_ms,
         "intercepting": interface.is_intercepting,
     }
+    if ros_version == "ros2":
+        if interface.kind == "action":
+            result.update(clients=list(interface.clients), servers=list(interface.servers))
+        elif interface.action_endpoint:
+            result["action_endpoint"] = interface.action_endpoint
+    return result
 
 
 def _common_monitor_methods(class_name: str, ros2: bool) -> str:
@@ -481,17 +407,18 @@ class {class_name}(Node):
         super().__init__(MONITOR_ID)
         self.lock = threading.RLock()
         self.order_lock = threading.RLock()
-        self.oracle = self._connect_oracle()
         ordered_delays = [item["max_delay_ms"] for item in INTERFACES if item["ordered"]]
         self.ordered_buffer = OrderedEventBuffer(max(ordered_delays) if ordered_delays else 0)
         self.interfaces_by_key = {{item["key"]: item for item in INTERFACES}}
+        self.ros_types = _load_ros_types()
         self.publishers_by_interface = {{}}
         self.service_clients_by_interface = {{}}
         self._stop_requested = False
         self.session_id = str(session_id or os.getppid())
         self._open_files(fresh_session)
+        self.oracle = self._connect_oracle()
         self._create_ros_interfaces()
-        self._publish_status("started", {{"interfaces": INTERFACES, "log_path": LOG_PATH}})
+        self._publish_status("started", {{"interfaces": INTERFACES, "log_path": str(Path(LOG_PATH).resolve())}})
         if dashboard:
             self._start_dashboard(dashboard_host, dashboard_port)
 
@@ -515,7 +442,8 @@ class {class_name}(Node):
 
     def _open_files(self, fresh_session: bool = False):
         Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
-        Path(STATUS_LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
+        if STATUS_ENABLED:
+            Path(STATUS_LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
         if fresh_session:
             Path(LOG_PATH).write_text("", encoding="utf-8")
             if STATUS_ENABLED:
@@ -539,17 +467,33 @@ class {class_name}(Node):
             return None
         if websocket is None:
             self._log_warning("websocket-client is not installed; monitor will run in log-only mode")
+            self._publish_status("oracle_error", {{"error": "websocket-client is not installed"}})
             return None
         try:
             return websocket.create_connection(ORACLE["url"], timeout=ORACLE["timeout"])
         except Exception as exc:
             self._log_warning("could not connect to oracle: " + str(exc))
+            self._publish_status("oracle_error", {{"error": str(exc)}})
             return None
 
-    def _event(self, interface: dict[str, Any], payload: Any, direction: str = "message") -> dict[str, Any]:
+    def _disconnect_oracle(self):
+        oracle = getattr(self, "oracle", None)
+        self.oracle = None
+        if oracle is not None and hasattr(oracle, "close"):
+            try:
+                oracle.close()
+            except Exception:
+                pass
+
+    def _event(
+        self, interface: dict[str, Any], payload: Any, direction: str = "message",
+        *, goal_id: str | None = None, goal_status: int | None = None, cancel_goal_info=None,
+    ) -> dict[str, Any]:
         observed = time.time()
         payload_dict = message_to_dict(payload)
-        event_time = source_time(payload, observed)
+        # SendGoal.Response.stamp is the time of acceptance (zero for a
+        # rejection), not the source time of the response event.
+        event_time = observed if ROS_VERSION == "ros2" and direction == "goal_response" else source_time(payload, observed)
         event = {{
             "__monitor": MONITOR_ID,
             "__kind": interface["kind"],
@@ -561,6 +505,10 @@ class {class_name}(Node):
             "__observed_time": observed,
             "__source_time": event_time,
         }}
+        if ROS_VERSION == "ros2" and (interface["kind"] == "action" or interface.get("action_endpoint")):
+            event.update(action_event(interface, direction, payload_dict, goal_id, message_to_dict(cancel_goal_info)))
+            event["time"] = event_time
+            return event
         if interface["kind"] == "topic":
             if isinstance(payload_dict, dict):
                 event.update(payload_dict)
@@ -570,7 +518,13 @@ class {class_name}(Node):
             event["time"] = event_time
             return event
 
-        event["service"] = interface["legacy_name"]
+        if interface["kind"] == "action":
+            event["action"] = interface["legacy_name"]
+            event["goal_id"] = goal_id
+            if goal_status is not None:
+                event["goal_status"] = goal_status
+        else:
+            event["service"] = interface["legacy_name"]
         event["time"] = event_time
         event[direction] = payload_dict
         if isinstance(payload_dict, dict) and "stamp" in payload_dict:
@@ -609,7 +563,8 @@ class {class_name}(Node):
         }}
         if extra:
             event.update(extra)
-        self._write_jsonl(self.status_file, event)
+        with self.lock:
+            self._write_jsonl(self.status_file, event)
 
     def _start_dashboard(self, host: str, port: int):
         if not STATUS_ENABLED:
@@ -620,7 +575,7 @@ class {class_name}(Node):
             def do_GET(handler_self):
                 path = urlparse(handler_self.path).path
                 if path == "/api/status":
-                    body = json.dumps(read_status_log(STATUS_LOG_PATH)).encode("utf-8")
+                    body = json.dumps(read_status(STATUS_LOG_PATH)).encode("utf-8")
                     handler_self.send_response(200)
                     handler_self.send_header("Content-Type", "application/json")
                     handler_self.send_header("Content-Length", str(len(body)))
@@ -702,7 +657,12 @@ class {class_name}(Node):
         try:
             self.oracle.send(json.dumps(self._wire_event(event)))
             response = self.oracle.recv()
+            if not response:
+                raise ConnectionError("empty response from oracle")
         except Exception as exc:
+            # The protocol has no request IDs. After a timeout a late response
+            # could otherwise determine the verdict on a different goal.
+            self._disconnect_oracle()
             self._publish_status("oracle_error", {{"error": str(exc)}})
             return True, "unknown", None
         try:
@@ -720,15 +680,14 @@ class {class_name}(Node):
             self._write_jsonl(self.log_file, wire_event)
             verdict, oracle_verdict, oracle_response = self._oracle_verdict(event)
             direction = event.get("__direction", "message")
-            blocked = (
-                interface["action"] == "filter"
-                and not verdict
-                and (interface["kind"] == "topic" or direction == "request")
-            )
+            filtering = self._requires_inline_decision(interface, direction)
+            blocked = filtering and not verdict
             communication_allowed = not blocked
             if blocked:
                 decision = "blocked"
-            elif interface["action"] == "filter" and (interface["kind"] == "topic" or direction == "request"):
+            elif filtering and interface["kind"] == "action":
+                decision = "allowed"
+            elif filtering:
                 decision = "forwarded"
             elif interface["kind"] == "service" and direction == "response":
                 decision = "response_logged"
@@ -742,7 +701,7 @@ class {class_name}(Node):
                     "action": interface["action"],
                     "direction": direction,
                     "event": wire_event,
-                    "payload": self._event_payload_for_status(wire_event),
+                    "payload": wire_event[direction] if ROS_VERSION == "ros1" and interface["kind"] == "action" else self._event_payload_for_status(wire_event),
                     "verdict": verdict,
                     "verdict_raw": oracle_verdict,
                     "blocked": blocked,
@@ -757,12 +716,22 @@ class {class_name}(Node):
             self._publish_verdict(oracle_verdict)
             if self._should_report_violation(oracle_verdict):
                 self._log_warning("property violation on " + interface["name"])
+                if getattr(self, "error_publisher", None) is not None:
+                    error = self.error_type()
+                    error.m_service = wire_event.get("service", "")
+                    error.m_topic = wire_event.get("topic", "")
+                    error.m_time = float(wire_event["time"])
+                    error.m_content = str(payload)
+                    if isinstance(oracle_response, dict):
+                        error.m_property = str(oracle_response.get("spec", ""))
+                    self.error_publisher.publish(error)
             self._request_stop_after_terminal_verdict(oracle_verdict)
             return communication_allowed
 
     def _requires_inline_decision(self, interface: dict[str, Any], direction: str) -> bool:
         return interface["action"] == "filter" and (
-            interface["kind"] == "topic" or direction == "request"
+            interface["kind"] == "topic" or direction in ("request", "goal")
+            or (ROS_VERSION == "ros2" and (interface["kind"] == "action" or bool(interface.get("action_endpoint"))))
         )
 
     def _process_ordered_ready(self, ready: list[tuple[dict[str, Any], Any, OrderedDecision]]):
@@ -773,18 +742,15 @@ class {class_name}(Node):
 
     def _drain_ordered_ready(self):
         with self.order_lock:
-            ready = self.ordered_buffer.flush_ready()
-        self._process_ordered_ready(ready)
+            self._process_ordered_ready(self.ordered_buffer.flush_ready())
 
     def _drain_ordered_expired(self):
         with self.order_lock:
-            ready = self.ordered_buffer.flush_expired()
-        self._process_ordered_ready(ready)
+            self._process_ordered_ready(self.ordered_buffer.flush_expired())
 
     def _flush_ordered_through(self, decision: OrderedDecision):
         with self.order_lock:
-            ready = self.ordered_buffer.flush_through(decision)
-        self._process_ordered_ready(ready)
+            self._process_ordered_ready(self.ordered_buffer.flush_through(decision))
 
     def _wait_for_ordered_decision(self, decision: OrderedDecision) -> bool:
         deadline = time.monotonic() + self.ordered_buffer.max_delay
@@ -801,24 +767,25 @@ class {class_name}(Node):
             decision.wait(min(remaining, 0.05))
         return decision.allowed
 
-    def _handle_or_buffer(self, interface: dict[str, Any], payload: Any, direction: str = "message") -> bool:
-        event = self._event(interface, payload, direction)
+    def _handle_or_buffer(
+        self, interface: dict[str, Any], payload: Any, direction: str = "message", **metadata
+    ) -> bool:
+        event = self._event(interface, payload, direction, **metadata)
         if not interface["ordered"]:
             return self._handle_event(interface, event, payload)
         event["__buffered_at"] = time.monotonic()
         decision = OrderedDecision(self._requires_inline_decision(interface, direction))
         with self.order_lock:
             self.ordered_buffer.push(event, payload, decision)
-            ready = self.ordered_buffer.flush_ready()
-        self._process_ordered_ready(ready)
+            self._process_ordered_ready(self.ordered_buffer.flush_ready())
         if decision.requires_decision:
             return self._wait_for_ordered_decision(decision)
         return True
 
     def close(self):
         with self.order_lock:
-            ready = self.ordered_buffer.flush_all()
-        self._process_ordered_ready(ready)
+            self._process_ordered_ready(self.ordered_buffer.flush_all())
+        self._disconnect_oracle()
         self._publish_status("stopped")
         dashboard_server = getattr(self, "_dashboard_server", None)
         if dashboard_server is not None:
@@ -850,6 +817,7 @@ except Exception:
 
     def _create_ros_interfaces(self):
         self.callback_group = ReentrantCallbackGroup()
+        self.action_proxies = []
         verdict_qos = QoSProfile(depth=1000, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.verdict_publisher = self.create_publisher(
             ROSMonitoringVerdictString,
@@ -857,10 +825,14 @@ except Exception:
             verdict_qos,
             callback_group=self.callback_group,
         )
+        action_endpoints = {{}}
         for interface in INTERFACES:
-            msg_type = globals()[interface["type"]]
-            if interface["kind"] == "topic":
-                subscribe_name = interface["remapped_name"] if interface["intercepting"] else interface["name"]
+            msg_type = self.ros_types[interface["type_fqn"]]
+            if interface.get("action_endpoint"):
+                base = interface["name"].rsplit("/_action/", 1)[0]
+                action_endpoints.setdefault(base, {{}})[interface["action_endpoint"]] = interface
+            elif interface["kind"] == "topic":
+                subscribe_name = interface["remapped_name"] if interface["publishers"] else interface["name"]
                 self.create_subscription(
                     msg_type,
                     subscribe_name,
@@ -871,6 +843,8 @@ except Exception:
                 if interface["intercepting"]:
                     publish_name = interface["name"] if interface["publishers"] else interface["remapped_name"]
                     self.publishers_by_interface[interface["name"]] = self.create_publisher(msg_type, publish_name, 1000)
+            elif interface["kind"] == "action":
+                self.action_proxies.append(ActionProxy(self, interface, msg_type))
             else:
                 self.create_service(
                     msg_type,
@@ -883,6 +857,18 @@ except Exception:
                     interface["name"],
                     callback_group=self.callback_group,
                 )
+        for base, endpoints in action_endpoints.items():
+            self.action_proxies.append(ActionProxy(self, {{"name": base}}, None, endpoints))
+        if self.action_proxies:
+            try:
+                from rosmonitoring_interfaces.msg import MonitorError
+            except ImportError:
+                self._log_warning("Build and source rosmonitoring_interfaces to publish monitor_error")
+            else:
+                self.error_type = MonitorError
+                self.error_publisher = self.create_publisher(MonitorError, MONITOR_ID + "/monitor_error", 1000)
+        if self.action_proxies and self.ordered_buffer.max_delay:
+            self.create_timer(0.05, self._drain_ordered_expired)
 
     def _topic_callback(self, interface):
         def callback(message):
@@ -932,7 +918,12 @@ def main(args=None):
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        executor.shutdown()
+        # A pending get_result callback cannot resume after spin stops.
+        executor.shutdown(timeout_sec=2.0 if monitor.action_proxies else None)
+        if not rclpy.ok():
+            # SIGINT can invalidate the ROS context before the last ordered
+            # events have been written. Their log and oracle still need flushing.
+            monitor.verdict_publisher = None
         monitor.close()
         monitor.destroy_node()
         if rclpy.ok():
@@ -959,6 +950,7 @@ class Node:
 {_common_monitor_methods(class_name, ros2=False)}
 
     def _create_ros_interfaces(self):
+        self.action_proxies = []
         self.verdict_publisher = rospy.Publisher(
             name=MONITOR_ID + "/monitor_verdict",
             data_class=ROSMonitoringVerdictString,
@@ -966,16 +958,20 @@ class Node:
             queue_size=1000,
         )
         for interface in INTERFACES:
-            msg_type = globals()[interface["type"]]
+            msg_type = self.ros_types[interface["type_fqn"]]
             if interface["kind"] == "topic":
-                subscribe_name = interface["remapped_name"] if interface["intercepting"] else interface["name"]
+                subscribe_name = interface["remapped_name"] if interface["publishers"] else interface["name"]
                 rospy.Subscriber(subscribe_name, msg_type, self._topic_callback(interface), queue_size=1000)
                 if interface["intercepting"]:
                     publish_name = interface["name"] if interface["publishers"] else interface["remapped_name"]
                     self.publishers_by_interface[interface["name"]] = rospy.Publisher(publish_name, msg_type, queue_size=1000)
+            elif interface["kind"] == "action":
+                self.action_proxies.append(ActionProxy(self, interface, msg_type))
             else:
                 rospy.Service(interface["remapped_name"], msg_type, self._service_callback(interface))
                 self.service_clients_by_interface[interface["name"]] = rospy.ServiceProxy(interface["name"], msg_type)
+        if self.action_proxies and self.ordered_buffer.max_delay:
+            rospy.Timer(rospy.Duration(0.05), lambda _: self._drain_ordered_expired())
 
     def _topic_callback(self, interface):
         def callback(message):
@@ -989,7 +985,7 @@ class Node:
         def callback(request):
             allowed = self._handle_or_buffer(interface, request, "request")
             if not allowed:
-                response_cls = getattr(globals()[interface["type"]], "_response_class", None)
+                response_cls = getattr(self.ros_types[interface["type_fqn"]], "_response_class", None)
                 return response_cls() if response_cls is not None else None
             rospy.wait_for_service(interface["name"])
             result = self.service_clients_by_interface[interface["name"]](request)
@@ -1019,17 +1015,20 @@ if __name__ == "__main__":
     return runtime
 
 
+def _interface_dependencies(monitors: tuple[MonitorSpec, ...], ros_version: str) -> str:
+    dependencies = {"std_msgs"}
+    for monitor in monitors:
+        for interface in monitor.interfaces:
+            dependencies.add(interface.type.split(".", 1)[0])
+        if monitor.actions or (ros_version == "ros2" and _has_actions(monitor)):
+            dependencies.add("action_msgs" if ros_version == "ros2" else "actionlib_msgs")
+            if ros_version == "ros2":
+                dependencies.add("rosmonitoring_interfaces")
+    return "\n".join(f"  <exec_depend>{dependency}</exec_depend>" for dependency in sorted(dependencies))
+
+
 def _ros2_package_xml(monitors: tuple[MonitorSpec, ...]) -> str:
-    dependencies = sorted(
-        {
-            interface.type.split(".", 1)[0]
-            for monitor in monitors
-            for interface in monitor.interfaces
-            if "." in interface.type
-        }
-        | {"std_msgs"}
-    )
-    dependency_xml = "\n".join(f"  <exec_depend>{dependency}</exec_depend>" for dependency in dependencies)
+    dependency_xml = _interface_dependencies(monitors, "ros2")
     return f"""<?xml version="1.0"?>
 <package format="3">
   <name>monitor</name>
@@ -1047,8 +1046,9 @@ def _ros2_package_xml(monitors: tuple[MonitorSpec, ...]) -> str:
 """
 
 
-def _ros2_setup(monitors: tuple[MonitorSpec, ...]) -> str:
+def _ros2_setup(monitors: tuple[MonitorSpec, ...], launches: Iterable[str] = ()) -> str:
     entry_points = "\n".join(f"            '{monitor.id} = monitor.{monitor.id}:main'," for monitor in monitors)
+    launch_files = ["launch/monitor.launch.py", *(f"launch/{name}" for name in launches)]
     return f"""from setuptools import setup
 
 package_name = 'monitor'
@@ -1060,7 +1060,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/launch', ['launch/monitor.launch.py']),
+        ('share/' + package_name + '/launch', {launch_files!r}),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -1109,10 +1109,10 @@ def _launch_setup(context, *args, **kwargs):
         )
         if wants_dashboard:
             arguments.extend(['--dashboard', '--dashboard-host', dashboard_host, '--dashboard-port', dashboard_port])
-            if fresh_session:
-                arguments.append('--fresh-session')
-            if session_id:
-                arguments.extend(['--session-id', session_id])
+        if fresh_session:
+            arguments.append('--fresh-session')
+        if session_id:
+            arguments.extend(['--session-id', session_id])
         nodes.append(Node(package='monitor', executable=monitor_id, name=monitor_id, output='screen', arguments=arguments))
     return nodes
 
@@ -1130,8 +1130,8 @@ def generate_launch_description():
 """
 
 
-def _ros1_package_xml() -> str:
-    return """<?xml version="1.0"?>
+def _ros1_package_xml(monitors: tuple[MonitorSpec, ...]) -> str:
+    return f"""<?xml version="1.0"?>
 <package format="2">
   <name>monitor</name>
   <version>3.0.0</version>
@@ -1140,7 +1140,7 @@ def _ros1_package_xml() -> str:
   <license>MIT</license>
   <buildtool_depend>catkin</buildtool_depend>
   <exec_depend>rospy</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
+{_interface_dependencies(monitors, "ros1")}
 </package>
 """
 

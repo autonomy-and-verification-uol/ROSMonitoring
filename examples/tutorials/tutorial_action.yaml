@@ -1,0 +1,14 @@
+ros_version: ros2
+monitors:
+  - monitor:
+      id: fibonacci_guard
+      log: ./logs/fibonacci_guard.jsonl
+      status:
+        log: ./logs/status.jsonl
+      oracle:
+        url: 127.0.0.1
+        port: 8080
+      actions:
+        - name: fibonacci
+          type: example_interfaces.action.Fibonacci
+          action: filter

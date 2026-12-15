@@ -1,6 +1,45 @@
 import json
+from io import BytesIO
+import shutil
+import subprocess
+from unittest.mock import Mock
 
+import pytest
+
+from rosmonitoring.config import parse_config
+from rosmonitoring.cli import main
+from rosmonitoring.generator import render_monitor_source
 from rosmonitoring.status import HTML, dashboard_payload, read_jsonl_tail, read_status
+
+
+@pytest.mark.parametrize("route", ["/", "/api/status", "/api/dashboard?refresh=1"])
+def test_standalone_dashboard_cli_http_responses(tmp_path, monkeypatch, route):
+    log = tmp_path / "status.jsonl"
+    events = tmp_path / "action.jsonl"
+    events.write_text('{"action":"count","goal_id":"abc","result":{"n":3},"time":2}\n')
+    log.write_text(json.dumps({"monitor": "m", "status": "started", "log_path": str(events)}) +
+                   '\n{"monitor":"m","status":"event","interface":"/count","verdict":false}\n')
+    server = Mock()
+    monkeypatch.setattr("rosmonitoring.status.ThreadingHTTPServer", server)
+    assert main(["status", "--status-log", str(log), "--port", "9876"]) == 0
+    address, handler_type = server.call_args.args
+    assert address == ("127.0.0.1", 9876)
+    server.return_value.serve_forever.assert_called_once()
+    handler = handler_type.__new__(handler_type)
+    handler.wfile = BytesIO()
+    handler.path = route
+    handler.send_response, handler.send_header, handler.end_headers = Mock(), Mock(), Mock()
+    handler.do_GET()
+    body = handler.wfile.getvalue()
+    handler.send_response.assert_called_once_with(200)
+    handler.send_header.assert_any_call("Content-Length", str(len(body)))
+    handler.end_headers.assert_called_once()
+    if route == "/":
+        assert body.decode() == HTML
+    elif route == "/api/status":
+        assert json.loads(body)["violations"] == 1
+    else:
+        assert json.loads(body)["recent_events"][0]["goal_id"] == "abc"
 
 
 def test_read_status_aggregates_events(tmp_path):
@@ -170,6 +209,109 @@ def test_read_status_stress_counts_many_monitors_interfaces_and_violations(tmp_p
     for monitor in status["monitors"].values():
         assert monitor["events"] == 80
         assert sum(monitor["interfaces"].values()) == 80
+
+
+@pytest.mark.parametrize("version", ["ros1", "ros2"])
+def test_long_action_trace_keeps_both_dashboards_and_monitor_metadata_in_sync(tmp_path, version):
+    log = tmp_path / "status.jsonl"
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    config = parse_config({"monitors": [{
+        "id": "proxy", "log": str(first), "status": {"log": str(log)},
+        "actions": [{"name": "count", "type": "demo.action.Count" if version == "ros2" else "demo.msg.CountAction"}],
+    }]})
+    module = {"__name__": "generated_monitor"}
+    exec(render_monitor_source(config.monitors[0], version), module)
+    starts = [
+        {"monitor": "logger", "status": "started", "log_path": "obsolete.jsonl"},
+        {"monitor": "logger", "status": "started", "log_path": str(second),
+         "interfaces": [{"kind": "topic", "name": "/count"}]},
+        {"monitor": "proxy", "status": "started", "log_path": str(first), "interfaces": module["INTERFACES"]},
+    ]
+    events = [{"action": "count", "feedback": {"n": n}, "time": n, "goal_id": "id"} for n in range(501)]
+    rows = [{"monitor": "proxy", "status": "event", "event": event, "verdict": True} for event in events]
+    log.write_text("null\n" + "\n".join(map(json.dumps, starts + rows)) + '\n{"monitor":')
+    first.write_text("\n".join(map(json.dumps, events)) + "\n[]\n")
+    second.write_text('{"topic":"count","data":"hello","time":502}\n')
+    standalone = dashboard_payload(log)
+    embedded = module["dashboard_payload"]()
+    for data in (standalone, embedded):
+        assert data["event_logs"] == {"proxy": str(first), "logger": str(second)}
+        assert data["status"]["events"] == 501
+        assert data["recent_status"] == rows[-200:]
+        assert data["monitor_configs"]["logger"]["interfaces"][0]["kind"] == "topic"
+        assert data["monitor_configs"]["proxy"]["interfaces"][0]["kind"] == "action"
+        assert len(data["recent_events"]) == 200
+        assert data["recent_events"][-1]["data"] == "hello"
+        assert data["recent_events_by_monitor"]["proxy"][0]["feedback"]["n"] == 301
+    assert read_jsonl_tail(first, limit=0) == []
+    assert embedded["recent_events"] == standalone["recent_events"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required to exercise the dashboard JavaScript")
+def test_dashboard_renders_action_phases_and_routes_same_name_interfaces():
+    script = HTML.split("<script>")[1].split("</script>")[0]
+    # Provide the DOM and fetch hooks used by the actual dashboard script.
+    harness = """
+    const assert = require('node:assert/strict');
+    const nodes = {};
+    const document = {
+      getElementById: name => nodes[name] ??= {value:"", addEventListener() {}},
+      querySelectorAll: () => []
+    };
+    const fetch = () => new Promise(() => {});
+    const setInterval = () => {};
+    """
+    checks = """
+    const base = {name:'/count', remapped_name:'/count_mon', intercepting:true, action:'filter'};
+    const interfaces = ['topic','service','action'].map(kind => ({...base, kind}));
+    const data = {status:{monitors:{}}, monitor_configs:{counter:{interfaces}}, recent_status:[], recent_events:[]};
+    const sample = {monitor:'counter', status:'event', interface:'/count', kind:'action', verdict:false};
+    for (const phase of ['goal','goal_response','feedback','status','cancel','cancel_response','result']) {
+      const request = phase === 'goal' || phase === 'cancel';
+      const event = {action:'count', time:1, goal_id:'', [phase]:phase === 'status' ? 0 : {value:'<test>'}};
+      const row = {...sample, direction:phase, payload:event[phase], event, communication_allowed:true};
+      assert.equal(eventKey(event), 'count');
+      assert.equal(eventDirection(event), phase);
+      assert.deepEqual(eventPayload(event), row.payload);
+      assert.equal(observedEndpoint(data,row), request ? '/count_mon' : '/count');
+      assert.equal(forwardedEndpoint(data,row), request ? '/count' : '/count_mon');
+      data.recent_status.push(row);
+      data.recent_events.push(event);
+    }
+    assert.equal(forwardedEndpoint(data,{...sample, direction:'goal', blocked:true}), '');
+    const topic = {...sample, kind:'topic', direction:'message', communication_allowed:true};
+    interfaces[0].subscribers = ['listener'];
+    assert.equal(observedEndpoint(data,topic), '/count');
+    assert.equal(forwardedEndpoint(data,topic), '/count_mon');
+    interfaces[0].publishers = ['talker'];
+    assert.equal(observedEndpoint(data,topic), '/count_mon');
+    assert.equal(forwardedEndpoint(data,topic), '/count');
+    assert.equal(forwardedEndpoint(data,{...sample,kind:'service',direction:'response'}), '/count_mon');
+    render(data);
+    assert(nodes.eventsBody.innerHTML.includes('&lt;test&gt;'));
+    assert(!nodes.eventsBody.innerHTML.includes('<test>'));
+    assert(nodes.sequenceBody.innerHTML.includes('forward cancel'));
+    assert(nodes.sequenceBody.innerHTML.includes('forward result'));
+    const request = {action_name:'/count', service:'/count/_action/get_result',
+                     event_kind:'get_result_request', request:{goal_id:{uuid:[1]}}};
+    const result = {...sample, communication_allowed:true, direction:'result_request', event:request};
+    assert.equal(eventDirection(request), 'get_result_request');
+    assert.equal(observedEndpoint(data,result), '/count_mon');
+    assert.equal(forwardedEndpoint(data,result), '/count');
+    interfaces[2].clients = ['driver'];
+    assert.equal(observedEndpoint(data,result), request.service + '_mon');
+    assert.equal(forwardedEndpoint(data,result), request.service);
+    result.event = {...request, event_kind:'get_result_response'};
+    assert.equal(observedEndpoint(data,result), request.service);
+    assert.equal(forwardedEndpoint(data,result), request.service + '_mon');
+    assert.equal(forwardedEndpoint(data,{...result, communication_allowed:false}), '');
+    result.event = {action_name:'/count', topic:'/count/_action/status', event_kind:'status', status_list:[]};
+    assert.equal(forwardedEndpoint(data,result), '');
+    interfaces[2].servers = ['robot'];
+    assert.equal(observedEndpoint(data,result), '/count/_action/status_mon');
+    assert.equal(forwardedEndpoint(data,result), '/count/_action/status');
+    """
+    subprocess.run(["node"], input=harness + script + checks, text=True, check=True, timeout=10)
 
 
 def test_dashboard_html_shows_payload_separately_from_raw_json():

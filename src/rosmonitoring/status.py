@@ -3,140 +3,16 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
 
-
-def read_status(log_path: str | Path) -> dict[str, Any]:
-    path = Path(log_path)
-    monitors: dict[str, dict[str, Any]] = {}
-    events = 0
-    violations = 0
-    if not path.exists():
-        return {"monitors": monitors, "events": events, "violations": violations}
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            monitor_id = item.get("monitor", "unknown")
-            monitor = monitors.setdefault(
-                monitor_id,
-                {"status": "unknown", "last_seen": None, "events": 0, "violations": 0, "interfaces": {}},
-            )
-            monitor["status"] = item.get("status", monitor["status"])
-            monitor["last_seen"] = item.get("time", monitor["last_seen"])
-            if item.get("status") == "event":
-                events += 1
-                monitor["events"] += 1
-                interface = item.get("interface", "unknown")
-                monitor["interfaces"][interface] = monitor["interfaces"].get(interface, 0) + 1
-                if item.get("verdict") is False:
-                    violations += 1
-                    monitor["violations"] += 1
-    return {"monitors": monitors, "events": events, "violations": violations}
-
-
-def read_jsonl_tail(log_path: str | Path, limit: int = 200) -> list[dict[str, Any]]:
-    path = Path(log_path)
-    if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return rows[-limit:]
-
-
-def monitor_event_log_paths(status_rows: list[dict[str, Any]]) -> dict[str, str]:
-    paths: dict[str, str] = {}
-    for item in status_rows:
-        monitor = item.get("monitor")
-        log_path = item.get("log_path")
-        if monitor and log_path:
-            paths[str(monitor)] = str(log_path)
-    return paths
-
-
-def read_monitor_events(
-    status_rows: list[dict[str, Any]],
-    *,
-    default_monitor: str | None = None,
-    default_log_path: str | Path | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    paths = monitor_event_log_paths(status_rows)
-    if default_monitor and default_log_path:
-        paths.setdefault(default_monitor, str(default_log_path))
-    events: dict[str, list[dict[str, Any]]] = {}
-    for monitor, path in sorted(paths.items()):
-        rows = []
-        for event in read_jsonl_tail(path):
-            annotated = dict(event)
-            annotated["_monitor"] = monitor
-            rows.append(annotated)
-        events[monitor] = rows
-    return events
-
-
-def monitor_configs_from_status_rows(
-    status_rows: list[dict[str, Any]],
-    current_config: dict[str, Any] | None = None,
-) -> dict[str, dict[str, Any]]:
-    configs: dict[str, dict[str, Any]] = {}
-    if current_config and current_config.get("id"):
-        configs[str(current_config["id"])] = dict(current_config)
-    for item in status_rows:
-        monitor = item.get("monitor")
-        if not monitor:
-            continue
-        config = configs.setdefault(str(monitor), {"id": str(monitor)})
-        if item.get("ros_version"):
-            config["ros_version"] = item["ros_version"]
-        if item.get("log_path"):
-            config["log_path"] = item["log_path"]
-        if item.get("interfaces"):
-            config["interfaces"] = item["interfaces"]
-    return configs
-
-
-def dashboard_payload(
-    status_log_path: str | Path,
-    *,
-    event_log_path: str | Path | None = None,
-    monitor_config: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    recent_status = read_jsonl_tail(status_log_path)
-    default_monitor = None
-    if monitor_config:
-        default_monitor = monitor_config.get("id")
-    events_by_monitor = read_monitor_events(
-        recent_status,
-        default_monitor=default_monitor,
-        default_log_path=event_log_path,
-    )
-    recent_events = []
-    for rows in events_by_monitor.values():
-        recent_events.extend(rows)
-    recent_events.sort(key=lambda item: item.get("time", 0))
-    return {
-        "status": read_status(status_log_path),
-        "status_log": str(status_log_path),
-        "event_log": str(event_log_path) if event_log_path else None,
-        "event_logs": monitor_event_log_paths(recent_status),
-        "recent_status": recent_status,
-        "recent_events": recent_events[-200:],
-        "recent_events_by_monitor": events_by_monitor,
-        "monitor_config": monitor_config or {},
-        "monitor_configs": monitor_configs_from_status_rows(recent_status, monitor_config),
-    }
+from ._dashboard import (
+    build_dashboard_payload as dashboard_payload,
+    monitor_configs_from_status_rows,
+    monitor_event_log_paths,
+    read_jsonl_tail,
+    read_monitor_events,
+    read_status,
+)
 
 
 HTML = """<!doctype html>
@@ -278,12 +154,18 @@ HTML = """<!doctype html>
       return configs;
     }
     function eventDirection(item) {
+      if (item.action_name && item.event_kind) return item.event_kind;
+      if (item.action && item.goal_id !== undefined && !item.topic) {
+        return ['goal', 'goal_response', 'cancel', 'cancel_response', 'feedback', 'result', 'status']
+          .find(key => Object.prototype.hasOwnProperty.call(item, key)) || 'message';
+      }
       if (Object.prototype.hasOwnProperty.call(item, 'request')) return 'request';
       if (Object.prototype.hasOwnProperty.call(item, 'response')) return 'response';
       return item.__direction || item.direction || 'message';
     }
     function eventPayload(item) {
       if (Object.prototype.hasOwnProperty.call(item, 'payload')) return item.payload;
+      if (item.action && item.goal_id !== undefined && !item.topic) return item[eventDirection(item)];
       if (Object.prototype.hasOwnProperty.call(item, 'request')) return item.request;
       if (Object.prototype.hasOwnProperty.call(item, 'response')) return item.response;
       if (Object.prototype.hasOwnProperty.call(item, 'data')) return item.data;
@@ -310,7 +192,7 @@ HTML = """<!doctype html>
         .filter(matchesFilter);
     }
     function eventKey(item) {
-      return item.interface || item.topic || item.service || '';
+      return item.interface || item.topic || item.service || item.action || '';
     }
     function verdictLabel(item) {
       if (item.verdict_raw !== undefined && item.verdict_raw !== null) return String(item.verdict_raw);
@@ -413,12 +295,31 @@ HTML = """<!doctype html>
     }
     function interfaceConfigFor(data, item) {
       const config = (monitorConfigs(data)[item.monitor] || {}).interfaces || [];
-      return config.find(interface => interface.name === item.interface || interface.legacy_name === item.interface) || {};
+      return config.find(entry => (!item.kind || entry.kind === item.kind) &&
+        (entry.name === item.interface || entry.legacy_name === item.interface)) || {};
+    }
+    function actionRoute(config, item) {
+      const event = item.event || {};
+      if ((!config.action_endpoint && config.kind !== 'action') ||
+          !event.action_name || !event.event_kind || !(event.service || event.topic)) return null;
+      const request = event.event_kind.endsWith('_request');
+      if (config.action_endpoint || config.clients?.length || config.servers?.length) {
+        const path = event.service || event.topic;
+        const original = path.startsWith('/') ? path : '/' + path;
+        const proxy = original + '_mon';
+        if (event.service) return request ? [proxy, original] : [original, proxy];
+        if (config.servers?.length || config.publishers?.length) return [proxy, original];
+        return [original, config.subscribers?.length ? proxy : ''];
+      }
+      return request ? [config.remapped_name, config.name] : [config.name, config.remapped_name];
     }
     function observedEndpoint(data, item) {
       const config = interfaceConfigFor(data, item);
+      const route = actionRoute(config, item);
+      if (route) return route[0];
       const direction = item.direction || eventDirection(item);
-      if (config.kind === 'topic' && config.intercepting) return config.remapped_name || item.interface || eventKey(item);
+      if (config.kind === 'action') return ['goal', 'cancel'].includes(direction) ? config.remapped_name : config.name;
+      if (config.kind === 'topic' && config.publishers?.length) return config.remapped_name;
       if (config.kind === 'service' && direction === 'request') return config.remapped_name || item.interface || eventKey(item);
       if (config.kind === 'service' && direction === 'response') return config.name || item.interface || eventKey(item);
       return item.interface || eventKey(item);
@@ -426,9 +327,14 @@ HTML = """<!doctype html>
     function forwardedEndpoint(data, item) {
       const config = interfaceConfigFor(data, item);
       const direction = item.direction || eventDirection(item);
-      const allowed = item.blocked === true ? false : item.verdict !== false;
-      if (config.kind === 'topic' && config.intercepting && config.action === 'filter' && allowed) {
-        return config.name || item.interface || eventKey(item);
+      const allowed = item.communication_allowed ?? !(item.blocked || (config.action === 'filter' && item.verdict === false));
+      const route = actionRoute(config, item);
+      if (route) return allowed ? route[1] : '';
+      if (config.kind === 'action' && !item.blocked) {
+        return ['goal', 'cancel'].includes(direction) ? config.name : config.remapped_name;
+      }
+      if (config.kind === 'topic' && config.intercepting && allowed) {
+        return config.publishers?.length ? config.name : config.remapped_name;
       }
       if (config.kind === 'service' && direction === 'request' && allowed) {
         return config.name || item.interface || eventKey(item);
@@ -530,7 +436,7 @@ HTML = """<!doctype html>
         esc(item.type_fqn || item.type),
         esc(item.action),
         esc(item.ordered),
-        `<code>${esc(item.remapped_name)}</code>`,
+        `<code>${esc(item.clients?.length || item.servers?.length ? item.name + '/_action/*_mon' : item.remapped_name)}</code>`,
         esc(item.intercepting)
       ]));
       document.getElementById('interfacesBody').innerHTML = table(['Monitor', 'Name', 'Kind', 'Type', 'Action', 'Ordered', 'Remapped', 'Intercepting'], rows);
@@ -539,12 +445,12 @@ HTML = """<!doctype html>
       const rows = (data.recent_events || []).filter(monitorMatches).filter(matchesFilter).slice().reverse().map(item => row([
         esc(item.time || ''),
         `<code>${esc(item._monitor || '')}</code>`,
-        esc(item.topic || item.service || ''),
+        esc(eventKey(item)),
         esc(eventDirection(item)),
         `<pre>${json(eventPayload(item))}</pre>`,
         `<pre>${json(item)}</pre>`
       ]));
-      document.getElementById('eventsBody').innerHTML = table(['Time', 'Monitor', 'Topic/Service', 'Direction', 'Payload', 'Raw Event'], rows);
+      document.getElementById('eventsBody').innerHTML = table(['Time', 'Monitor', 'Interface', 'Direction', 'Payload', 'Raw Event'], rows);
     }
     function renderStatus(data) {
       const rows = (data.recent_status || []).filter(monitorMatches).filter(matchesFilter).slice().reverse().map(item => row([

@@ -1,7 +1,16 @@
+import array
 import ast
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import importlib.util
 import json
 from pathlib import Path
+import runpy
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from rosmonitoring.config import parse_config
 from rosmonitoring.generator import generate_project, render_monitor_source
@@ -890,6 +899,77 @@ def test_rendered_monitor_ordered_topic_and_service_can_share_ros_name(tmp_path:
     ]
 
 
+def test_generated_ros1_action_filter_and_lifecycle(tmp_path):
+    version, ros_type, dependency = "ros1", "demo_msgs.msg.CountAction", "actionlib_msgs"
+    config = parse_config({"monitors": [{
+        "id": "counter", "log": "counter.jsonl",
+        "actions": [{
+            "name": "/robot/count", "type": ros_type, "action": "filter",
+            "ordering": {"enabled": True, "max_delay_ms": 1},
+        }],
+    }]}, ros_version=version)
+    generate_project(config, tmp_path)
+    manifest = (tmp_path / "monitor/package.xml").read_text()
+    assert f"<exec_depend>{dependency}</exec_depend>" in manifest
+    assert "<exec_depend>demo_msgs</exec_depend>" in manifest
+    module = _load_rendered_monitor(tmp_path, version, config)
+    monitor = module.ROSMonitor_counter.__new__(module.ROSMonitor_counter)
+    events, statuses = _prepare_rendered_monitor(module, monitor, tmp_path, version)
+    action, = module.INTERFACES
+    assert action["intercepting"] and action["remapped_name"] == "/robot/count_mon"
+    assert action["key"] == "action:/robot/count"
+    monitor._oracle_verdict = lambda event: (False, "false", None)
+    try:
+        assert not monitor._handle_or_buffer(action, {"n": 9}, "goal", goal_id="blocked")
+        for direction, payload in [
+            ("goal_response", {"accepted": True}),
+            ("feedback", {"sequence": array.array("i", [1, 2])}),
+            ("cancel", {"before": 0}),
+            ("cancel_response", {"return_code": 0}),
+            ("status", 2),
+            ("result", {"sequence": [1, 2]}),
+        ]:
+            assert monitor._handle_or_buffer(action, payload, direction, goal_id="in_progress")
+    finally:
+        monitor.close()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert all(row["action"] == "/robot/count" and "service" not in row for row in rows)
+    assert rows[0]["goal_id"] == "blocked" and rows[0]["goal"] == {"n": 9}
+    assert rows[2]["feedback"] == {"sequence": [1, 2]}
+    assert all(row["goal_id"] == "in_progress" for row in rows[1:])
+    statuses = [json.loads(line) for line in statuses.read_text().splitlines()][:-1]
+    assert all(row["kind"] == "action" and not row["will_stop"] for row in statuses)
+    assert [row["direction"] for row in statuses if row["blocked"]] == ["goal"]
+    assert statuses[2]["payload"] == {"sequence": [1, 2]}
+
+
+def test_ordered_action_logs_merge_with_topics_and_services(tmp_path):
+    config = parse_config({"monitors": [{
+        "id": "mixed", "log": "events.jsonl",
+        "topics": [{"name": "count", "type": "demo.msg.Count", "ordered": True}],
+        "services": [{"name": "count", "type": "demo.srv.Count", "ordered": True}],
+        "actions": [{"name": "count", "type": "demo.action.Count",
+                     "ordering": {"enabled": True, "max_delay_ms": 10000}}],
+    }]})
+    module = _load_rendered_monitor(tmp_path, config=config)
+    monitor = module.ROSMonitor_mixed.__new__(module.ROSMonitor_mixed)
+    events, statuses = _prepare_rendered_monitor(module, monitor, tmp_path, "mixed")
+    topic, service, action = module.INTERFACES
+    monitor._oracle_verdict = lambda event: (False, "currently_false", None)
+    try:
+        assert monitor._handle_or_buffer(action, {"stamp": {"sec": 9}}, "goal", goal_id="01" * 16)
+        monitor._handle_or_buffer(topic, {"stamp": {"sec": 5}})
+        monitor._handle_or_buffer(service, {"stamp": {"sec": 8}}, "request")
+    finally:
+        monitor.close()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert [row["time"] for row in rows] == [5, 8, 9]
+    assert rows[-1]["goal_id"] == {"uuid": [1] * 16}
+    status = [json.loads(line) for line in statuses.read_text().splitlines()][:-1]
+    assert [row["kind"] for row in status] == ["topic", "service", "action"]
+    assert not any(row["blocked"] for row in status)
+
+
 def test_rendered_monitor_fresh_session_clears_logs_and_records_session(tmp_path: Path):
     module = _load_rendered_monitor(tmp_path)
     module.LOG_PATH = str(tmp_path / "events.jsonl")
@@ -899,6 +979,7 @@ def test_rendered_monitor_fresh_session_clears_logs_and_records_session(tmp_path
 
     monitor = module.ROSMonitor_battery_guard.__new__(module.ROSMonitor_battery_guard)
     monitor.session_id = "session-a"
+    monitor.lock = threading.RLock()
     monitor._open_files(fresh_session=True)
     try:
         monitor._publish_status("started")
@@ -998,6 +1079,105 @@ def test_generate_ros2_project_updates_multi_monitor_entry_points_and_stale_sour
     assert (tmp_path / "monitor" / "monitor" / "second_guard.py").is_file()
 
 
+@pytest.mark.parametrize("dashboard,selection,expected", [
+    ("false", "first", []), ("true", "first", ["first_guard"]), ("true", "second_guard", ["second_guard"]),
+])
+def test_launch_forwards_shared_session_to_every_monitor(tmp_path, monkeypatch, dashboard, selection, expected):
+    generate_project(_two_monitor_config(), tmp_path, ros_version="ros2")
+    monkeypatch.setitem(sys.modules, "launch", SimpleNamespace(LaunchDescription=list))
+    monkeypatch.setitem(sys.modules, "launch.actions", SimpleNamespace(DeclareLaunchArgument=Mock(), OpaqueFunction=Mock()))
+    monkeypatch.setitem(sys.modules, "launch.substitutions", SimpleNamespace(
+        LaunchConfiguration=lambda key: SimpleNamespace(perform=lambda context: context[key])
+    ))
+    monkeypatch.setitem(sys.modules, "launch_ros.actions", SimpleNamespace(Node=SimpleNamespace))
+    launch = runpy.run_path(str(tmp_path / "monitor/launch/monitor.launch.py"))
+    nodes = launch["_launch_setup"]({
+        "dashboard": dashboard, "dashboard_monitor": selection, "dashboard_host": "127.0.0.1",
+        "dashboard_port": "9999", "fresh_session": "true", "session_id": "trial",
+    })
+    assert len(nodes) == 2
+    assert [node.name for node in nodes if "--dashboard" in node.arguments] == expected
+    assert all(node.arguments[-3:] == ["--fresh-session", "--session-id", "trial"] for node in nodes)
+
+
+@pytest.mark.parametrize("version", ["ros1", "ros2"])
+@pytest.mark.parametrize("side,source,target", [
+    (None, "/count", None), ("publishers", "/count_mon", "/count"), ("subscribers", "/count", "/count_mon"),
+])
+def test_topic_proxy_never_republishes_to_its_own_input(tmp_path, version, side, source, target):
+    topic = {"name": "count", "type": "demo.msg.Count", "action": "filter"}
+    if side:
+        topic[side] = ["node"]
+    config = parse_config({"monitors": [{"id": "proxy", "log": "events", "topics": [topic]}]})
+    module = _load_rendered_monitor(tmp_path, version, config)
+    monitor = module.ROSMonitor_proxy.__new__(module.ROSMonitor_proxy)
+    monitor.ros_types = {"demo.msg.Count": object}
+    monitor.publishers_by_interface = {}
+    monitor.ordered_buffer = module.OrderedEventBuffer()
+    monitor._handle_or_buffer = Mock(side_effect=[False, True])
+    if version == "ros1":
+        module.rospy = Mock()
+        subscribe, publish = module.rospy.Subscriber, module.rospy.Publisher
+    else:
+        module.QoSProfile = module.DurabilityPolicy = module.ReentrantCallbackGroup = Mock()
+        subscribe = monitor.create_subscription = Mock()
+        publish = monitor.create_publisher = Mock()
+    monitor._create_ros_interfaces()
+    name_index = 0 if version == "ros1" else 1
+    assert subscribe.call_args.args[name_index] == source
+    callback = subscribe.call_args.args[2]
+    callback("rejected")
+    callback("allowed")
+    if target:
+        assert publish.call_args.args[name_index] == target
+        publish.return_value.publish.assert_called_once_with("allowed")
+    else:
+        assert not monitor.publishers_by_interface
+
+
+def test_ordered_goal_cannot_escape_while_another_thread_flushes_its_verdict(tmp_path):
+    config = parse_config({"monitors": [{
+        "id": "proxy", "log": "events",
+        "actions": [{"name": "run", "type": "demo.action.Run", "action": "filter",
+                     "ordering": {"enabled": True, "max_delay_ms": 50}}],
+    }]})
+    module = _load_rendered_monitor(tmp_path, config=config)
+    monitor = module.ROSMonitor_proxy.__new__(module.ROSMonitor_proxy)
+    events, _ = _prepare_rendered_monitor(module, monitor, tmp_path, "ordered_goal")
+    interface, = module.INTERFACES
+    waiting, at_oracle, release = threading.Event(), threading.Event(), threading.Event()
+    wait = monitor._wait_for_ordered_decision
+
+    def wait_for_decision(decision):
+        waiting.set()
+        return wait(decision)
+
+    def verdict(event):
+        if event.get("event_kind") == "start_action_request":
+            at_oracle.set()
+            assert release.wait(5)
+            return False, "currently_false", None
+        return True, "true", None
+
+    monitor._wait_for_ordered_decision = wait_for_decision
+    monitor._oracle_verdict = verdict
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        goal = pool.submit(monitor._handle_or_buffer, interface, {"stamp": 1}, "goal", goal_id="01" * 16)
+        try:
+            assert waiting.wait(2)
+            feedback = pool.submit(monitor._handle_or_buffer, interface, {"stamp": 2}, "feedback", goal_id="02" * 16)
+            assert at_oracle.wait(2)
+            # The ordering window expires during the in-flight oracle call.
+            with pytest.raises(FutureTimeout):
+                goal.result(timeout=0.15)
+        finally:
+            release.set()
+        assert goal.result(timeout=2) is False
+        assert feedback.result(timeout=2) is True
+    monitor.close()
+    assert [json.loads(row)["goal_id"]["uuid"] for row in events.read_text().splitlines()] == [[1] * 16, [2] * 16]
+
+
 def test_generate_ros1_project_files(tmp_path: Path):
     written = generate_project(_config(), tmp_path, ros_version="ros1")
     rel = {path.relative_to(tmp_path).as_posix() for path in written}
@@ -1037,3 +1217,92 @@ def test_generate_ros1_project_updates_multi_monitor_install_and_launch_files(tm
     generate_project(_two_monitor_config(), tmp_path, ros_version="ros1")
 
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("mode", ["log", "filter"])
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("source", ["actions", "endpoints"])
+def test_ros2_student_action_oracle_contract(tmp_path, source, ordered, mode):
+    """The paper's eight phases have one wire schema for both YAML styles."""
+    name = "/robot_mon/navigate_to_pose"
+    base = name + "/_action/"
+    action_type = "nav2_msgs.action.NavigateToPose"
+    settings = {"action": mode, "ordering": {"enabled": ordered, "max_delay_ms": 1}}
+    raw = {"id": "nav", "log": "nav.jsonl"}
+    if source == "actions":
+        raw["actions"] = [{"name": name + "/", "type": action_type, **settings}]
+    else:
+        raw["topics"] = [
+            {"name": base + "feedback", "type": action_type + "_FeedbackMessage", **settings},
+            {"name": base + "status", "type": "action_msgs.msg.GoalStatusArray", **settings},
+        ]
+        raw["services"] = [
+            {"name": base + "send_goal", "type": action_type + "_SendGoal", **settings},
+            {"name": base + "get_result", "type": action_type + "_GetResult", **settings},
+            {"name": base + "cancel_goal", "type": "action_msgs.srv.CancelGoal", **settings},
+        ]
+    module = _load_rendered_monitor(tmp_path, config=parse_config({"monitors": [raw]}))
+    monitor = module.ROSMonitor_nav.__new__(module.ROSMonitor_nav)
+    path, status = _prepare_rendered_monitor(module, monitor, tmp_path, "nav")
+    socket = monitor.oracle = Mock()
+    socket.recv.return_value = json.dumps({"verdict": "currently_false", "spec": "nav_safe"})
+    monitor.error_publisher = Mock()
+    monitor.error_type = SimpleNamespace
+    uid = {"uuid": list(range(16))}
+    other = {"uuid": [12] * 16}
+    key = bytes(uid["uuid"]).hex()
+    info = {"goal_id": uid, "stamp": {"sec": 12, "nanosec": 23}}
+    info2 = dict(info, goal_id=other)
+    phases = [
+        ("goal", "start_action_request", "send_goal", {"goal_id": uid, "goal": {"pose": {}}}),
+        ("goal_response", "start_action_response", "send_goal", {"accepted": True, "stamp": info["stamp"]}),
+        ("result_request", "get_result_request", "get_result", {"goal_id": uid}),
+        ("feedback", "feedback", "feedback", {"feedback": {"distance_remaining": 2.5}, "goal_id": uid}),
+        ("status", "status", "status", {"status_list": [
+            {"goal_info": info, "status": 4}, {"goal_info": info2, "status": 2}]}),
+        ("cancel", "cancel_action_request", "cancel_goal", {"goal_info": info}),
+        ("cancel_response", "cancel_action_response", "cancel_goal",
+         {"return_code": 0, "goals_canceling": [info2]}),
+        ("result", "get_result_response", "get_result", {"status": 5, "result": {"error_code": 0}}),
+    ]
+    try:
+        for direction, kind, endpoint, payload in phases:
+            interface = next(i for i in module.INTERFACES
+                             if i["kind"] == "action" or i.get("action_endpoint") == endpoint)
+            allowed = monitor._handle_or_buffer(
+                interface, payload, direction, goal_id=None if direction == "status" else key,
+                cancel_goal_info=info if direction == "cancel_response" else None,
+            )
+            assert allowed == (mode == "log")
+    finally:
+        monitor.close()
+    oracle = [json.loads(c.args[0]) for c in socket.send.call_args_list]
+    assert len(oracle) == len(phases)
+    assert oracle == list(map(json.loads, path.read_text().splitlines()))
+    decisions = [r for r in map(json.loads, status.read_text().splitlines()) if r["status"] == "event"]
+    assert len(decisions) == len(phases)
+    assert all(r["blocked"] == (mode == "filter") for r in decisions)
+    errors = [c.args[0] for c in monitor.error_publisher.publish.call_args_list]
+    assert len(errors) == len(phases)
+    for row, error in zip(oracle, errors):
+        phase = next(p for p in phases if p[1] == row["event_kind"])
+        direction, kind, endpoint, payload = phase
+        assert row["action_name"] == name and error.m_time == row["time"]
+        assert error.m_property == "nav_safe" and error.m_content
+        if endpoint in {"feedback", "status"}:
+            assert row["topic"] == error.m_topic == base + endpoint
+            assert row[endpoint if endpoint == "feedback" else "status_list"] == payload.get("feedback", payload.get("status_list"))
+            assert "service" not in row
+        else:
+            assert row["service"] == error.m_service == base + endpoint
+            expected = "request" if kind.endswith("_request") else "response"
+            assert row[expected] == payload
+            assert ("request" in row) != ("response" in row)
+        if endpoint == "cancel_goal":
+            assert row["cancel_goal_info"] == info
+        if endpoint != "status":
+            assert row["goal_id"] == uid and row["goal_id_key"] == json.dumps(uid, sort_keys=True)
+        if direction == "status" or direction == "cancel_response":
+            assert row["goal_ids"] == ([uid, other] if direction == "status" else [other])
+            assert row["goal_id_keys"] == [json.dumps(g, sort_keys=True) for g in row["goal_ids"]]
+        assert not any(key.startswith("__") for key in row)

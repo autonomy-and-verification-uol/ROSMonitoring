@@ -33,6 +33,13 @@ monitors:
         - name: set_bool
           type: std_srvs.srv.SetBool
           action: filter
+      actions:
+        - name: smoke_action
+          type: actionlib.msg.TestAction
+          action: log
+        - name: no_server
+          type: actionlib.msg.TestAction
+          action: filter
 YAML
 
 python3 -m rosmonitoring.cli validate /tmp/ros1_config.yaml --ros-version ros1
@@ -106,6 +113,8 @@ for _ in range(80):
         "/smoke_chatter_mon" in topics
         and "/smoke_chatter" in topics
         and "/ros1_smoke_monitor/monitor_verdict" in topics
+        and "/smoke_action_mon/status" in topics
+        and "/no_server_mon/result" in topics
         and "/set_bool_mon" in services
         and "/set_bool" in services
     ):
@@ -128,9 +137,100 @@ verdict_echo_pid=
 rosservice call /set_bool_mon "data: true" >/tmp/ros1_service_call.log
 
 python3 - <<'PY'
+import sys
+from types import SimpleNamespace
+
+import actionlib
+from actionlib.msg import TestAction, TestActionGoal, TestActionResult, TestFeedback, TestGoal, TestResult
+from actionlib_msgs.msg import GoalStatus
+import rospy
+
+sys.path.insert(0, "/tmp/ros1_ws/src/monitor/src")
+from ros1_smoke_monitor import ActionProxy
+
+rospy.init_node("ros1_action_smoke")
+received = []
+
+def accept():
+    goal = server.accept_new_goal()
+    received.append(goal.goal)
+    server.publish_feedback(TestFeedback(feedback=goal.goal))
+    if goal.goal == 7:
+        server.set_succeeded(TestResult(result=14))
+    elif goal.goal < 0:
+        server.set_aborted(TestResult(result=-2))
+
+server = actionlib.SimpleActionServer("/smoke_action", TestAction, auto_start=False)
+server.register_goal_callback(accept)
+server.register_preempt_callback(lambda: server.set_preempted(TestResult(result=-1)))
+server.start()
+client = actionlib.SimpleActionClient("/smoke_action_mon", TestAction)
+assert client.wait_for_server(rospy.Duration(10)), "action server unavailable"
+client.send_goal(TestGoal(goal=7))
+assert client.wait_for_result(rospy.Duration(5))
+assert client.get_state() == GoalStatus.SUCCEEDED and client.get_result().result == 14
+client.send_goal(TestGoal(goal=-1))
+assert client.wait_for_result(rospy.Duration(5))
+assert client.get_state() == GoalStatus.ABORTED and client.get_result().result == -2
+for value, cancel in (
+    (8, client.cancel_goal),
+    (10, client.cancel_all_goals),
+    (11, lambda: client.cancel_goals_at_and_before_time(rospy.Time.now())),
+):
+    feedback = []
+    client.send_goal(TestGoal(goal=value), feedback_cb=lambda msg: feedback.append(msg.feedback))
+    for _ in range(100):
+        if feedback:
+            break
+        rospy.sleep(0.05)
+    assert feedback == [value], feedback
+    cancel()
+    assert client.wait_for_result(rospy.Duration(5))
+    assert client.get_state() == GoalStatus.PREEMPTED and client.get_result().result == -1
+
+# Exercise the rejection wire protocol with a fixed negative decision, without
+# requiring a WebSocket client in the ROS1 base image.
+blocked = ActionProxy(
+    SimpleNamespace(_handle_or_buffer=lambda *args, **kwargs: False),
+    {"name": "/smoke_action", "remapped_name": "/smoke_action_blocked"},
+    TestAction,
+)
+client = actionlib.SimpleActionClient("/smoke_action_blocked", TestAction)
+assert client.wait_for_server(rospy.Duration(10))
+client.send_goal(TestGoal(goal=9))
+assert client.wait_for_result(rospy.Duration(5))
+assert client.get_state() == GoalStatus.REJECTED
+assert received == [7, -1, 8, 10, 11], received
+
+# No server publishes a status heartbeat here, so use the actionlib topics
+# directly to verify an attempted goal still gets a rejection with its own ID.
+replies = []
+result_sub = rospy.Subscriber("/no_server_mon/result", TestActionResult, replies.append)
+goal_pub = rospy.Publisher("/no_server_mon/goal", TestActionGoal, queue_size=1)
+for _ in range(100):
+    if result_sub.get_num_connections() and goal_pub.get_num_connections():
+        break
+    rospy.sleep(0.05)
+else:
+    raise SystemExit("proxy for absent action server did not start")
+request = TestActionGoal()
+request.goal_id.id = "client-disconnected"
+request.goal_id.stamp = rospy.Time.now()
+goal_pub.publish(request)
+for _ in range(100):
+    if replies:
+        break
+    rospy.sleep(0.05)
+assert len(replies) == 1, replies
+assert replies[0].status.goal_id == request.goal_id
+assert replies[0].status.status == GoalStatus.REJECTED
+PY
+
+python3 - <<'PY'
 from pathlib import Path
 import json
 import time
+from actionlib_msgs.msg import GoalStatus
 
 monitor_log = Path("/tmp/ros1_ws/logs/ros1_smoke_monitor.jsonl")
 server_log = Path("/tmp/ros1_ws/logs/service_server.jsonl")
@@ -147,6 +247,21 @@ for _ in range(40):
             assert any(row.get("service") == "set_bool" and row.get("request", {}).get("data") is True for row in rows), rows
             assert any(row.get("service") == "set_bool" and row.get("response", {}).get("success") is True for row in rows), rows
             assert server == [{"data": True}], server
+            action_rows = [row for row in rows if row.get("action") == "smoke_action"]
+            goals = {row["goal"]["goal"]: row["goal_id"] for row in action_rows if "goal" in row}
+            assert set(goals) == {7, -1, 8, 10, 11} and len(set(goals.values())) == 5
+            results = {r["goal_id"]: (r["goal_status"], r["result"]["result"]) for r in action_rows if "result" in r}
+            assert results[goals[7]] == (GoalStatus.SUCCEEDED, 14)
+            assert results[goals[-1]] == (GoalStatus.ABORTED, -2)
+            for value in (8, 10, 11):
+                assert results[goals[value]] == (GoalStatus.PREEMPTED, -1)
+                assert any(r["goal_id"] == goals[value] and "feedback" in r for r in action_rows)
+            cancels = [(r["goal_id"], r["cancel"]["before"]) for r in action_rows if "cancel" in r]
+            assert [goal_id for goal_id, stamp in cancels] == [goals[8], "", ""], cancels
+            assert cancels[1][1] == {"secs": 0, "nsecs": 0}
+            assert cancels[2][1]["secs"] > 0
+            assert any(item.get("status") == "action_error" and item["interface"] == "/no_server"
+                       and item["goal_id"] == "client-disconnected" for item in status)
             assert any(item.get("monitor") == "ros1_smoke_monitor" and item.get("status") == "event" for item in status), status
             assert "unknown" in verdict_echo.read_text(encoding="utf-8"), verdict_echo.read_text(encoding="utf-8")
             print("ROS1 smoke ok")

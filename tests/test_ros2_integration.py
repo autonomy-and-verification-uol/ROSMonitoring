@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import runpy
 import shutil
 import signal
 import socket
@@ -20,6 +21,31 @@ pytestmark = pytest.mark.skipif(
     shutil.which("ros2") is None,
     reason="ROS2 is not available in PATH",
 )
+
+
+@pytest.mark.parametrize("tutorial", [
+    path for path in sorted((Path(__file__).resolve().parents[1] / "examples/tutorials").glob("*.yaml"))
+    if path.stem != "ros1_legacy_compatible"
+], ids=lambda path: path.stem)
+def test_tutorial_interfaces_have_real_ros2_type_support(tutorial):
+    pytest.importorskip("rclpy")
+    from rclpy.type_support import check_for_type_support
+    from rosmonitoring.config import load_config
+    from rosmonitoring.generator import render_monitor_source
+
+    for spec in load_config(tutorial, ros_version="ros2").monitors:
+        module = {"__name__": "generated_monitor"}
+        exec(render_monitor_source(spec, "ros2"), module)
+        types = module["_load_ros_types"]()
+        for interface in spec.interfaces:
+            ros_type = types[interface.type]
+            check_for_type_support(ros_type)
+            if interface.kind == "action":
+                assert ros_type.Goal() and ros_type.Feedback() and ros_type.Result()
+            elif interface.kind == "service":
+                assert ros_type.Request() and ros_type.Response()
+            else:
+                assert hasattr(ros_type(), "get_fields_and_field_types")
 
 
 def _run(command: str, *, cwd: Path, env: dict[str, str], timeout: float = 20.0) -> subprocess.CompletedProcess:
@@ -524,3 +550,470 @@ def test_ros2_online_offline_services_ordering_and_status(tmp_path: Path):
             _stop(process)
         _stop(server)
         _stop(oracle)
+
+
+def test_ros2_action_proxy(tmp_path: Path, monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    import websocket
+    import yaml
+    from action_msgs.msg import GoalStatus
+    from example_interfaces.action import Fibonacci
+    from rclpy.action import ActionClient
+    from rosmonitoring.config import parse_config
+    from rosmonitoring.generator import generate_project
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(random.randint(120, 220)))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    env = os.environ.copy()
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    port = _free_port()
+    config = yaml.safe_load((examples / "tutorials/tutorial_action.yaml").read_text())
+    spec = config["monitors"][0]["monitor"]
+    spec["oracle"]["port"] = port
+    spec["actions"][0]["ordering"] = {"enabled": True, "max_delay_ms": 25}
+    generate_project(parse_config(config), tmp_path / "src")
+    _run("colcon build", cwd=tmp_path, env=env, timeout=120)
+
+    def oracle_ready():
+        connection = websocket.create_connection(f"ws://127.0.0.1:{port}", timeout=1)
+        connection.close()
+        return True
+
+    def start(command):
+        process = _start(command, cwd=tmp_path, env=env)
+        processes.append(process)
+
+    def wait(future):
+        rclpy.spin_until_future_complete(node, future, timeout_sec=8)
+        assert future.done(), "timed out waiting for action response"
+        return future.result()
+
+    def send(order):
+        return wait(client.send_goal_async(
+            Fibonacci.Goal(order=order), feedback_callback=lambda msg: feedback.append(msg)
+        ))
+
+    processes = []
+    feedback = []
+    rclpy.init()
+    node = rclpy.create_node("action_probe")
+    client = ActionClient(node, Fibonacci, "/fibonacci_mon")
+    try:
+        start(f"exec {sys.executable} {examples}/oracles/tutorial_oracle.py --port {port}")
+        _wait_for(oracle_ready, detail="tutorial oracle")
+        start(f"exec {sys.executable} {examples}/ros2_system/fibonacci_server.py")
+        start(". install/setup.bash && exec ros2 run monitor fibonacci_guard")
+        assert client.wait_for_server(timeout_sec=12)
+        start(". install/setup.bash && exec ros2 topic echo --once --full-length "
+              "/fibonacci_guard/monitor_error rosmonitoring_interfaces/msg/MonitorError")
+        _wait_for(lambda: node.count_subscribers("/fibonacci_guard/monitor_error") > 0,
+                  detail="typed action warning subscriber")
+        assert not send(21).accepted  # blocked by oracle
+        warning = processes[-1]
+        _wait_for(lambda: warning.poll() is not None, detail="typed action warning")
+        warning_text = _stop(processes.pop())
+        assert "m_service: fibonacci/_action/send_goal" in warning_text, warning_text
+        assert "order=21" in warning_text
+        assert not send(1).accepted   # rejected by server
+        first = send(20)
+        second = send(5)
+        assert first.accepted and second.accepted
+        pending = first.get_result_async()
+        completed = wait(second.get_result_async())
+        assert completed.status == GoalStatus.STATUS_SUCCEEDED
+        assert list(completed.result.sequence) == [0, 1, 1, 2, 3]
+        assert any(msg.goal_id == first.goal_id for msg in feedback)
+        assert any(msg.goal_id == second.goal_id for msg in feedback)
+        canceled = wait(first.cancel_goal_async())
+        assert canceled.goals_canceling[0].goal_id == first.goal_id
+        assert wait(pending).status == GoalStatus.STATUS_CANCELED
+
+        logs = tmp_path / "logs"
+        _wait_for(lambda: (logs / "fibonacci_guard.jsonl").read_text().count('"result":') >= 2)
+        rows = _wait_for_file_lines(logs / "fibonacci_guard.jsonl", 1)
+        assert all(row["action_name"] == "fibonacci" for row in rows)
+        by_order = {row["request"]["goal"]["order"]: row["goal_id"] for row in rows
+                    if row["event_kind"] == "start_action_request"}
+        assert by_order[5] == {"uuid": list(map(int, second.goal_id.uuid))}
+        assert by_order[20] == {"uuid": list(map(int, first.goal_id.uuid))}
+
+        def responses(order, kind):
+            return [row["response"] for row in rows if row.get("goal_id") == by_order[order]
+                    and row["event_kind"] == kind]
+
+        assert not responses(21, "start_action_response")
+        assert not responses(1, "start_action_response")[0]["accepted"]
+        assert responses(20, "cancel_action_response")[0]["goals_canceling"][0]["goal_id"] == by_order[20]
+        assert responses(5, "get_result_response")[0]["result"]["sequence"] == [0, 1, 1, 2, 3]
+        assert responses(20, "get_result_response")[0]["status"] == GoalStatus.STATUS_CANCELED
+        status = _wait_for_file_lines(logs / "status.jsonl", 1)
+        assert [row["payload"]["goal"] for row in status if row.get("blocked")] == [{"order": 21}]
+        oracle = _wait_for_file_lines(logs / "oracle.jsonl", len(rows))
+        assert [row["event"] for row in oracle[:len(rows)]] == rows
+        assert {row["event_kind"] for row in rows} == {
+            "start_action_request", "start_action_response", "get_result_request", "get_result_response",
+            "cancel_action_request", "cancel_action_response", "feedback", "status",
+        }
+
+        # The Humble CLI only sends cancellation on SIGINT when it has
+        # already seen a status for the accepted goal. Unlike ActionClient's
+        # cancel_goal_async(), this catches status arriving before acceptance.
+        start("exec ros2 action send_goal /fibonacci_mon example_interfaces/action/Fibonacci '{order: 20}' --feedback")
+
+        def cli_has_feedback():
+            lines = (logs / "fibonacci_guard.jsonl").read_text().splitlines()
+            return any("feedback" in row and row["goal_id"] not in by_order.values()
+                       for row in map(json.loads, lines))
+
+        _wait_for(cli_has_feedback, timeout=8, interval=0.05, detail="CLI action feedback")
+        cli_output = _stop(processes.pop(), timeout=8)
+        assert "Goal finished with status: CANCELED" in cli_output, cli_output
+
+        # A pending get_result must not keep the executor alive after Ctrl+C.
+        running = send(20)
+        assert running.accepted
+        outstanding = running.get_result_async()
+        deadline = time.monotonic() + 5.0
+        while not any(msg.goal_id == running.goal_id for msg in feedback):
+            assert time.monotonic() < deadline
+            rclpy.spin_once(node, timeout_sec=0.1)
+        assert not outstanding.done()
+        report = _stop(processes.pop(), timeout=8)
+        assert "Traceback" not in report, report
+        assert _wait_for_file_lines(logs / "status.jsonl", 1)[-1]["status"] == "stopped", report
+    finally:
+        client.destroy()
+        node.destroy_node()
+        rclpy.shutdown()
+        for process in reversed(processes):
+            print(_stop(process))
+
+
+def test_ros2_offline_actions_server_loss_recovery_and_cached_results(tmp_path, monkeypatch):
+    """Run a generated monitor, two real action types and their clients in one executor."""
+    rclpy = pytest.importorskip("rclpy")
+    from action_msgs.msg import GoalStatus
+    from action_msgs.srv import CancelGoal
+    from action_tutorials_interfaces.action import Fibonacci as OtherFibonacci
+    from example_interfaces.action import Fibonacci
+    from rclpy.action import ActionClient, ActionServer
+    from rclpy.executors import SingleThreadedExecutor
+    from std_msgs.msg import String
+    from rosmonitoring.config import parse_config
+    from rosmonitoring.generator import generate_project
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(random.randint(120, 220)))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    events = tmp_path / "events.jsonl"
+    status = tmp_path / "status.jsonl"
+    config = parse_config({"monitors": [{
+        "id": "offline", "log": str(events), "status": {"log": str(status)},
+        "topics": [{"name": "a/count", "type": "std_msgs.msg.String", "subscribers": ["listener"]}],
+        "actions": [
+            {"name": "a/count", "type": "example_interfaces.action.Fibonacci"},
+            {"name": "/b/count", "type": "action_tutorials_interfaces.action.Fibonacci"},
+        ],
+    }]})
+    generate_project(config, tmp_path)
+    generated = runpy.run_path(str(tmp_path / "monitor/monitor/offline.py"))
+    rclpy.init()
+    executor = SingleThreadedExecutor()
+    monitor = generated["ROSMonitor_offline"]()
+    probe = rclpy.create_node("action_probe")
+    executor.add_node(monitor)
+    executor.add_node(probe)
+    primary = ActionClient(probe, Fibonacci, "/a/count_mon")
+    other = ActionClient(probe, OtherFibonacci, "/b/count_mon")
+    held = []
+
+    def finish(handle):
+        handle.succeed()
+        return Fibonacci.Result(sequence=[handle.request.order])
+
+    def abort(handle):
+        handle.abort()
+        return OtherFibonacci.Result(sequence=[-handle.request.order])
+
+    def spin_until(condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            assert time.monotonic() < deadline, "timed out waiting for ROS2 executor"
+            executor.spin_once(timeout_sec=0.1)
+
+    def wait(future):
+        spin_until(future.done)
+        return future.result()
+
+    server = ActionServer(probe, Fibonacci, "/a/count", finish, handle_accepted_callback=held.append)
+    other_server = ActionServer(probe, OtherFibonacci, "/b/count", abort)
+    try:
+        assert primary.wait_for_server(timeout_sec=5)
+        assert other.wait_for_server(timeout_sec=5)
+        received = []
+        publisher = probe.create_publisher(String, "/a/count", 10)
+        probe.create_subscription(String, "/a/count_mon", lambda msg: received.append(msg.data), 10)
+        spin_until(lambda: publisher.get_subscription_count() and probe.count_publishers("/a/count_mon"))
+        publisher.publish(String(data="same name, separate topic"))
+        spin_until(lambda: bool(received))
+        proxy = monitor.action_proxies[0]
+        original = wait(primary.send_goal_async(Fibonacci.Goal(order=7)))
+        assert original.accepted and held[0].goal_id == original.goal_id
+        # Compare with the server directly. Some rclpy versions leave the
+        # return code at zero while removing the rejected goal from the list.
+        cancel_service = probe.create_client(CancelGoal, "/a/count/_action/cancel_goal")
+        request = CancelGoal.Request()
+        request.goal_info.goal_id = original.goal_id
+        direct = wait(cancel_service.call_async(request))
+        cancel = wait(original.cancel_goal_async())
+        assert cancel == direct and not cancel.goals_canceling
+        pending = original.get_result_async()
+        spin_until(lambda: bool(proxy.pending))
+
+        # A long action must not monopolize even a single-threaded executor.
+        concurrent = wait(other.send_goal_async(OtherFibonacci.Goal(order=3)))
+        aborted = wait(concurrent.get_result_async())
+        assert aborted.status == GoalStatus.STATUS_ABORTED
+        assert list(aborted.result.sequence) == [-3]
+        assert not pending.done()
+
+        server.destroy()
+        server = None
+        assert wait(pending).status == GoalStatus.STATUS_UNKNOWN
+        assert not proxy.pending
+        missing = wait(primary.send_goal_async(Fibonacci.Goal(order=8)))
+        assert not missing.accepted
+
+        server = ActionServer(probe, Fibonacci, "/a/count", finish)
+        recovered = wait(primary.send_goal_async(Fibonacci.Goal(order=9)))
+        assert recovered.accepted
+        for _ in range(2):
+            cached = wait(recovered.get_result_async())
+            assert cached.status == GoalStatus.STATUS_SUCCEEDED
+            assert list(cached.result.sequence) == [9]
+
+        rows = _wait_for_file_lines(events, 1)
+        assert received == ["same name, separate topic"]
+        assert [row["topic"] for row in rows if "topic" in row and "event_kind" not in row] == ["a/count"]
+        results = [(row["action_name"], row["response"]["result"]["sequence"]) for row in rows
+                   if row.get("event_kind") == "get_result_response"]
+        assert results == [("/b/count", [-3]), ("a/count", [9]), ("a/count", [9])]
+        diagnostics = _wait_for_file_lines(status, 1)
+        errors = [(r["endpoint"], r["goal_id"]) for r in diagnostics if r["status"] == "action_error"]
+        assert errors == [("get_result", bytes(original.goal_id.uuid).hex()),
+                          ("send_goal", bytes(missing.goal_id.uuid).hex())]
+        assert {r["verdict_raw"] for r in diagnostics if r["status"] == "event"} == {"unknown"}
+    finally:
+        if server is not None:
+            server.destroy()
+        other_server.destroy()
+        primary.destroy()
+        other.destroy()
+        executor.shutdown(timeout_sec=1.0)
+        monitor.close()
+        monitor.destroy_node()
+        probe.destroy_node()
+        rclpy.shutdown()
+
+
+def test_ros2_shutdown_flushes_remaining_ordered_events(tmp_path, monkeypatch):
+    """Reproduce Ctrl+C on an idle monitor with a partially filled ordering window."""
+    rclpy = pytest.importorskip("rclpy")
+    from geometry_msgs.msg import PoseStamped
+    from rosmonitoring.config import load_config
+    from rosmonitoring.generator import generate_project
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(random.randint(120, 220)))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    tutorial = Path(__file__).resolve().parents[1] / "examples/tutorials/ordered_pose_log.yaml"
+    generate_project(load_config(tutorial), tmp_path)
+    rclpy.init()
+    probe = rclpy.create_node("ordered_shutdown_probe")
+    publisher = probe.create_publisher(PoseStamped, "/ordered_pose", 10)
+    process = _start(
+        f"exec {sys.executable} monitor/monitor/ordered_pose_log.py",
+        cwd=tmp_path, env=os.environ.copy(),
+    )
+    try:
+        _wait_for(lambda: publisher.get_subscription_count() > 0, detail="ordered monitor subscription")
+        for sec in (20, 10, 15, 11):
+            message = PoseStamped()
+            message.header.stamp.sec = sec
+            publisher.publish(message)
+        log = tmp_path / "logs/ordered_pose_log.jsonl"
+        _wait_for_file_lines(log, 1)
+        time.sleep(0.25)
+    finally:
+        output = _stop(process)
+        probe.destroy_node()
+        rclpy.shutdown()
+    assert process.returncode == 0, output
+    assert [json.loads(row)["time"] for row in log.read_text().splitlines()] == [10, 11, 15, 20]
+    assert json.loads((tmp_path / "logs/status.jsonl").read_text().splitlines()[-1])["status"] == "stopped"
+
+
+@pytest.mark.parametrize("layout", ["grouped", "explicit"])
+def test_ros2_student_endpoint_enforcement_and_remapping(tmp_path, monkeypatch, layout):
+    """Drive the eight violation points over DDS with deterministic service replies."""
+    rclpy = pytest.importorskip("rclpy")
+    import xml.etree.ElementTree as ET
+    from action_msgs.msg import GoalInfo, GoalStatus, GoalStatusArray
+    from action_msgs.srv import CancelGoal
+    from example_interfaces.action import Fibonacci
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import qos_profile_action_status_default
+    from unique_identifier_msgs.msg import UUID
+    from rosmonitoring.config import parse_config
+    from rosmonitoring.generator import generate_project
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(random.randint(120, 220)))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    launch = tmp_path / "demo.xml"
+    launch.write_text('<launch><node name="client" pkg="bench"/><node name="server" pkg="bench"/></launch>')
+    action = "/bench_action_0"
+    prefix = action + "/_action/"
+    fqn = "example_interfaces.action.Fibonacci"
+    spec = {"id": "proxy", "log": str(tmp_path / "events"), "status": {"log": str(tmp_path / "status")},
+            "oracle": {"url": "127.0.0.1", "port": _free_port()}}
+    if layout == "grouped":
+        spec["actions"] = [{"name": action, "type": fqn, "action": "filter",
+                            "clients": ["client"], "servers": ["server"]}]
+    else:
+        def channel(endpoint, ros_type, node):
+            return {"type": ros_type, "name": prefix + endpoint, "action": "filter", "publishers": [node]}
+
+        spec["services"] = [channel("send_goal", fqn + "_SendGoal", "client"),
+                            channel("get_result", fqn + "_GetResult", "client"),
+                            channel("cancel_goal", "action_msgs.srv.CancelGoal", "client")]
+        spec["topics"] = [channel("feedback", fqn + "_FeedbackMessage", "server"),
+                          channel("status", "action_msgs.msg.GoalStatusArray", "server")]
+    config = parse_config({"monitors": [spec], "nodes": [
+        {"name": name, "package": "bench", "path": str(launch)} for name in ("client", "server")
+    ]})
+    generate_project(config, tmp_path)
+    generated = runpy.run_path(str(tmp_path / "monitor/monitor/proxy.py"))
+    cls = generated["ROSMonitor_proxy"]
+
+    # Real rclpy publishers, subscribers and services. A local verdict function
+    # targets one phase at a time without coupling the test to network timing.
+    deny = set()
+    observed = []
+
+    def verdict(self, event):
+        phase = event["event_kind"]
+        observed.append(phase)
+        return phase not in deny, "currently_false" if phase in deny else "currently_true", None
+
+    cls._connect_oracle = lambda self: None
+    cls._oracle_verdict = verdict
+    rclpy.init()
+    executor = SingleThreadedExecutor()
+    monitor = cls()
+    nodes = {}
+    root = ET.parse(tmp_path / "monitor/launch/demo_instrumented.xml")
+    for item in root.findall("node"):
+        args = ["--ros-args"]
+        for remap in item.findall("remap"):
+            args.extend(["-r", remap.get("from") + ":=" + remap.get("to")])
+        nodes[item.get("name")] = rclpy.create_node(item.get("name"), cli_args=args)
+    client, server = nodes["client"], nodes["server"]
+    for node in (monitor, client, server):
+        executor.add_node(node)
+    goals, results, cancels, feedback, statuses = [], [], [], [], []
+
+    def accept(req, reply):
+        goals.append(req)
+        reply.accepted = True
+        return reply
+
+    def complete(req, reply):
+        results.append(req)
+        reply.status = GoalStatus.STATUS_SUCCEEDED
+        reply.result.sequence = [1, 2, 3]
+        return reply
+
+    def cancel(req, reply):
+        cancels.append(req)
+        reply.goals_canceling = [req.goal_info]
+        return reply
+
+    def spin_until(condition):
+        deadline = time.monotonic() + 6
+        while not condition():
+            assert time.monotonic() < deadline, (observed, len(goals), len(results), len(cancels))
+            executor.spin_once(timeout_sec=0.05)
+
+    def call(endpoint, request, blocked):
+        deny.clear()
+        deny.add(blocked)
+        future = services[endpoint].call_async(request)
+        spin_until(future.done)
+        return future.result()
+
+    impl = Fibonacci.Impl
+    services = {}
+    uid = UUID(uuid=list(range(16)))
+    second = UUID(uuid=[23] * 16)
+    try:
+        for name, interface, handler in [
+            ("send_goal", impl.SendGoalService, accept), ("get_result", impl.GetResultService, complete),
+            ("cancel_goal", CancelGoal, cancel),
+        ]:
+            server.create_service(interface, prefix + name, handler)
+            services[name] = client.create_client(interface, prefix + name)
+            assert services[name].wait_for_service(timeout_sec=5)
+        fb_pub = server.create_publisher(impl.FeedbackMessage, prefix + "feedback", 10)
+        state_pub = server.create_publisher(GoalStatusArray, prefix + "status", qos_profile_action_status_default)
+        client.create_subscription(impl.FeedbackMessage, prefix + "feedback", feedback.append, 10)
+        client.create_subscription(GoalStatusArray, prefix + "status", statuses.append, qos_profile_action_status_default)
+        spin_until(lambda: fb_pub.get_subscription_count() and state_pub.get_subscription_count()
+                   and client.count_publishers(prefix + "feedback") and client.count_publishers(prefix + "status"))
+
+        start = impl.SendGoalService.Request(goal_id=uid, goal=Fibonacci.Goal(order=5))
+        assert not call("send_goal", start, "start_action_request").accepted and not goals
+        assert not call("send_goal", start, "start_action_response").accepted
+        assert goals == [start] and len(cancels) == 1 and cancels[-1].goal_info.goal_id == uid
+        assert call("send_goal", start, None).accepted
+        result = impl.GetResultService.Request(goal_id=uid)
+        assert call("get_result", result, "get_result_request").status == GoalStatus.STATUS_UNKNOWN
+        assert not results
+        reply = call("get_result", result, "get_result_response")
+        assert reply.status == GoalStatus.STATUS_ABORTED and not reply.result.sequence
+        assert results == [result]
+        req = CancelGoal.Request(goal_info=GoalInfo(goal_id=uid))
+        req.goal_info.stamp.sec = 123
+        assert call("cancel_goal", req, "cancel_action_request").return_code == CancelGoal.Response.ERROR_REJECTED
+        assert len(cancels) == 1
+        assert call("cancel_goal", req, "cancel_action_response").return_code == CancelGoal.Response.ERROR_REJECTED
+        assert cancels[1:] == [req, req]
+        deny.clear()
+        deny.add("feedback")
+        fb = impl.FeedbackMessage(goal_id=uid, feedback=Fibonacci.Feedback(sequence=[1]))
+        fb_pub.publish(fb)
+        spin_until(lambda: len(cancels) == 4)
+        assert cancels[-1].goal_info == GoalInfo(goal_id=uid)
+        deny.add("status")
+        snapshot = GoalStatusArray(status_list=[
+            GoalStatus(goal_info=GoalInfo(goal_id=key), status=2) for key in (uid, second)
+        ])
+        state_pub.publish(snapshot)
+        spin_until(lambda: len(cancels) == 5)
+        assert cancels[-1].goal_info == GoalInfo(goal_id=second)
+        deny.clear()
+        # A nonviolating publication acts as the delivery barrier for each topic.
+        fb.feedback.sequence = [2]
+        fb_pub.publish(fb)
+        snapshot.status_list[0].status = 4
+        state_pub.publish(snapshot)
+        spin_until(lambda: feedback and statuses)
+        assert feedback == [fb] and statuses == [snapshot]
+        assert list(call("get_result", result, None).result.sequence) == [1, 2, 3]
+        assert not monitor.action_proxies[0].action_goals
+        assert set(observed) == {event[1] for event in generated["ACTION_PHASES"].values()}
+        assert len([r for r in map(json.loads, (tmp_path / "status").read_text().splitlines())
+                    if r.get("blocked")]) == 8
+    finally:
+        executor.shutdown()
+        monitor.close()
+        for node in (client, server, monitor):
+            node.destroy_node()
+        rclpy.shutdown()

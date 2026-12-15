@@ -16,13 +16,13 @@ The following contracts are considered release-critical:
 2. Topic events contain `topic`, `time`, and flattened payload fields.
 3. Service request events contain `service`, `time`, and `request`.
 4. Service response events contain `service`, `time`, and `response`.
-5. ROS1 and ROS2 generation both support topics and services.
+5. ROS1 and ROS2 generation both support topics, services and actions.
 6. `action: log` never blocks communication.
-7. `action: filter` blocks negative topic and service-request verdicts.
+7. `action: filter` checks topic messages, service requests, ROS1 action goals and every ROS2 action phase.
 8. `currently_false` and final `false` remain distinguishable.
 9. Warning levels distinguish current and final false verdicts.
 10. Passive monitors may stop after terminal `true` or `false`.
-11. Filter/service monitors keep running after terminal verdicts.
+11. Intercepting monitors keep running after terminal verdicts.
 12. Offline monitors publish/report `unknown`, not definitive `true`.
 13. Oracle failures are reported and degrade to `unknown` rather than crashing.
 14. The legacy ROS verdict topic exists as `/<monitor_id>/monitor_verdict`.
@@ -30,13 +30,26 @@ The following contracts are considered release-critical:
 16. ROS2 verdict topics use transient-local durability.
 17. Services are monitored in two steps: request then response.
 18. Ordered mode uses source/publication time.
-19. Ordered mode merges all ordered topics/services in one monitor.
+19. Ordered mode merges all ordered topics, services and actions in one monitor.
 20. Ordered mode also handles stamped out-of-order events on one topic.
 21. Generated packages declare required ROS dependencies.
 22. Generated packages remove stale monitor files when regenerated.
 23. Dashboard/status logs support multiple monitors.
 24. Fresh sessions clear logs predictably.
 25. Example YAML files remain valid and renderable.
+26. Action events retain the client goal ID and numeric sequences serialize as arrays.
+27. ROS1 relays feedback, status, cancellation and results regardless of verdict.
+28. ROS2 checks cancellation before dispatch and repeats the original selector if the response fails the check.
+29. Losing a ROS2 action service releases pending calls without adding a fictitious server reply to the trace.
+30. The dashboard keeps interface metadata after more than 200 events.
+31. All nodes in a generated launch receive the requested session ID and fresh-session setting.
+32. An oracle timeout cannot apply a late response to the next goal.
+33. A status that arrives before goal acceptance still reaches a client with a goal handle, so Ctrl+C can cancel a running goal through the ROS2 CLI.
+34. Whole ROS2 actions and manually declared endpoints produce the same eight event kinds, UUID metadata and payloads.
+35. Each of the [eight intervention points](../README.md#ros2-action-filtering) produces the specified ROS reply or topic suppression and downstream calls.
+36. XML remapping selects the declared clients and servers, preserving the original launch file.
+37. The generated ROS2 MonitorError type and publication thresholds match the documented warning levels.
+38. The Clearpath trace exercises all three interlocks and keeps navigation active for mixed status arrays.
 
 ## Test Layers
 
@@ -45,7 +58,7 @@ The following contracts are considered release-critical:
 Run:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
+PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -rs -p no:cacheprovider --ignore=tests/test_ros2_integration.py
 ```
 
 These tests do not require ROS to be installed. They cover:
@@ -71,16 +84,24 @@ These tests do not require ROS to be installed. They cover:
 - turtlesim + TL/Reelay case-study YAML/property validation;
 - trusted legacy oracle tree presence.
 
-### ROS2 Integration Test
+The documentation tests parse shell examples with Bash, check internal
+links and JSON, compile the generated monitors for inline YAML examples
+and send multiple messages to the sample oracle. With Node.js available,
+the dashboard tests execute the JavaScript with simulated DOM elements.
+
+### ROS2 integration tests
 
 Run:
 
 ```bash
 source /opt/ros/humble/setup.bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider tests/test_ros2_integration.py
+ROS_LOCALHOST_ONLY=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=src:$PYTHONPATH \
+  python3 -m pytest -q -rs -p no:cacheprovider tests/test_ros2_integration.py
 ```
 
-This test builds and runs a real ROS2 workspace. It checks:
+These tests build and run generated packages and use real ROS2 nodes.
+The tests need `example_interfaces`, `action_msgs`, `action_tutorials_interfaces`,
+`std_msgs` and `geometry_msgs`. They cover the following behaviors.
 
 - `colcon` build of generated package;
 - real monitor executables;
@@ -92,6 +113,13 @@ This test builds and runs a real ROS2 workspace. It checks:
 - accepted service request forwarding;
 - rejected service request blocking;
 - service response event logging;
+- concurrent Fibonacci goals, feedback, result retrieval and cancellation
+- DDS checks for all eight enforcement cases with grouped and explicit endpoint YAML
+- oracle rejection and independent rejection by the real action server
+- actual ROS2 type support for every tutorial interface
+- abort, refusal to cancel, server disappearance, recovery and cached result requests
+- topic and action routing under a shared name
+- ordered log flushing on SIGINT and shutdown while awaiting an action result
 - single-topic ordered `PoseStamped` reordering;
 - global ordered reordering across two topics;
 - status JSONL rows;
@@ -114,6 +142,10 @@ This test uses `ros:noetic-ros-base` and checks:
 - `roscore` startup;
 - ROS1 topic monitor forwarding;
 - ROS1 service monitor forwarding;
+- actionlib goal, feedback, result and cancellation forwarding
+- an actionlib client receiving a rejection for a blocked goal
+- server abort, cancellation of all goals and cancellation up to a timestamp
+- rejection when no goal listener is present
 - event JSONL rows;
 - status JSONL rows;
 - legacy latched verdict topic `/ros1_smoke_monitor/monitor_verdict`.
@@ -125,9 +157,7 @@ Run:
 ```bash
 source /opt/ros/humble/setup.bash
 export PYTHONPATH="$PWD/src:${PYTHONPATH:-}"
-base=/tmp/rosmonitoring_tutorial_builds
-rm -rf "$base"
-mkdir -p "$base"
+base="$(mktemp -d)"
 for yaml in examples/tutorials/*.yaml; do
   name="$(basename "$yaml" .yaml)"
   if [ "$name" = "ros1_legacy_compatible" ]; then
@@ -200,37 +230,27 @@ The hardening pass added or strengthened tests for:
 - turtlesim case-study configuration, helper scripts, and TL/Reelay property
   abstraction.
 
-## Latest Verified Results
+## Interpreting results
 
-The hardening pass on this checkout produced:
+Record the commit, ROS distribution and pytest summary for each run. Check
+the list of skipped tests, particularly on a machine without ROS2. A complete
+ROS2 run includes the live action tests, the ordered shutdown check and
+the tutorial interface checks. The ROS1 container should finish with
+`ROS1 smoke ok` and exit successfully.
 
-- Unsourced unit/regression suite: `64 passed, 1 skipped`.
-- Full pytest suite with ROS Humble sourced: `65 passed`.
-- Focused examples/generator/status suite: `44 passed`.
-- Standalone ROS2 integration: `1 passed`.
-- ROS1 Docker smoke: `ROS1 smoke ok`.
-- Tutorial matrix: all tutorial YAML files validated, 10 ROS2 packages built,
-  and the ROS1 tutorial package generated.
-- Dashboard JavaScript syntax check: passed with `node --check`.
-- Turtlesim case-study monitor: generated and built.
-- Turtlesim TL/Reelay offline oracle smoke check: passed.
-- Turtlesim complete ROS2 E2E case study with real `turtlesim`: passed.
-  Evidence from the latest run: `1766` dashboard events, `2` dashboard
-  violations, `currently_true` and `currently_false` verdicts on the ROS verdict
-  topic, unsafe `linear.x = 3.2` observed in monitor logs but absent from
-  `/turtle1/cmd_vel`, safe teleport to `x = 7.0, y = 7.0` forwarded, and unsafe
-  teleport to `x = 11.0` blocked while the turtle remained at the accepted safe
-  pose.
+Run the optional turtlesim case study separately. The pytest suite checks
+its configuration and property examples. Only a live run with turtlesim
+and TL/Reelay verifies that the application actually receives the allowed
+commands and rejects unsafe ones.
 
 ## Manual Release Checklist
 
 Before pushing a release branch:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
-
 source /opt/ros/humble/setup.bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider tests/test_ros2_integration.py
+ROS_LOCALHOST_ONLY=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=src:$PYTHONPATH \
+  python3 -m pytest -q -rs -p no:cacheprovider
 
 tests/ros1_docker_smoke.sh
 ```
@@ -256,7 +276,7 @@ the framework contracts and the highest-risk combinations:
 - ROS1 and ROS2 generation;
 - real ROS2 runtime behavior;
 - real ROS1 runtime smoke behavior;
-- topic and service monitoring;
+- topic, service and action monitoring
 - log and filter actions;
 - online, offline, and oracle-error cases;
 - ordered single-topic and multi-interface traces;

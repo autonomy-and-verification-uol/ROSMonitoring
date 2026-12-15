@@ -1,3 +1,8 @@
+import array
+from types import SimpleNamespace
+
+import pytest
+
 from rosmonitoring.events import OrderedEventBuffer, message_to_dict, source_time
 
 
@@ -20,6 +25,31 @@ class Message:
 
 def test_message_to_dict_uses_slots():
     assert message_to_dict(Message())["data"] == "ok"
+
+
+def test_ros_numeric_sequences_are_json_arrays():
+    assert message_to_dict({"sequence": array.array("i", [0, 1, 1])}) == {"sequence": [0, 1, 1]}
+
+
+def test_fixed_size_ros_array_conversion_is_recursive():
+    samples = SimpleNamespace(tolist=lambda: [[1.0, 2.0], [3.0, 4.0]])
+    assert message_to_dict({"samples": samples}) == {"samples": [[1.0, 2.0], [3.0, 4.0]]}
+
+
+@pytest.mark.parametrize("message,expected", [
+    (SimpleNamespace(stamp=0), 0.0),
+    (SimpleNamespace(stamp=SimpleNamespace(secs=8, nsecs=500000000)), 8.5),
+    ({"header": {"stamp": {}}, "stamp": 9}, 9.0),
+    ({"header": {"stamp": 1}, "stamp": 9}, 1.0),
+    ({"stamp": None}, 123.0),
+])
+def test_source_time_fallbacks_and_zero_stamps(message, expected):
+    assert source_time(message, fallback=123.0) == expected
+
+
+def test_idle_ordering_buffer_has_no_pending_events():
+    buffer = OrderedEventBuffer(max_delay_ms=50)
+    assert buffer.flush_ready() == buffer.flush_all() == []
 
 
 def test_message_to_dict_handles_nested_plain_values_and_private_state():

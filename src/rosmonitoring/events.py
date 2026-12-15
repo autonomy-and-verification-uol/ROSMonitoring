@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import array
 from dataclasses import dataclass, field
 import heapq
 import itertools
@@ -13,8 +14,10 @@ def message_to_dict(message: Any) -> Any:
         return message
     if isinstance(message, bytes):
         return message.decode("utf-8", errors="replace")
-    if isinstance(message, (list, tuple)):
+    if isinstance(message, (list, tuple, array.array)):
         return [message_to_dict(item) for item in message]
+    if hasattr(message, "tolist"):
+        return message_to_dict(message.tolist())
     if isinstance(message, dict):
         return {str(key): message_to_dict(value) for key, value in message.items()}
     slots = getattr(message, "__slots__", None)
